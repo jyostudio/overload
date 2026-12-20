@@ -1,29 +1,73 @@
 {
   "name": "@jyostudio/overload",
-  "version": "0.1.15",
-  "description": "method overload",
-  "source": "src/index.js",
-  "main": "src/index.js",
+  "version": "0.2.0",
+  "description": "C#-style method overload resolution for JavaScript/TypeScript",
+  "source": "src/index.ts",
+  "main": "dist/index.js",
   "unpkg": "dist/index.js",
   "jsdelivr": "dist/index.js",
   "type": "module",
-  "types": "src/index.d.ts",
-  "typings": "src/index.d.ts",
+  "types": "dist/index.d.ts",
+  "typings": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./json-schema": {
+      "types": "./dist/matchers/json-schema.d.ts",
+      "import": "./dist/jsonSchema.js"
+    },
+    "./decorator": {
+      "types": "./dist/decorators/setter-check.d.ts",
+      "import": "./dist/decorator.js"
+    },
+    "./dist/index.js": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./dist/jsonSchema.js": {
+      "types": "./dist/matchers/json-schema.d.ts",
+      "import": "./dist/jsonSchema.js"
+    },
+    "./dist/decorator.js": {
+      "types": "./dist/decorators/setter-check.d.ts",
+      "import": "./dist/decorator.js"
+    },
+    "./package.json": "./package.json",
+    "./esbuild": {
+      "types": "./dist/aot/esbuild.d.ts",
+      "import": "./dist/aot/esbuild.js"
+    }
+  },
   "scripts": {
     "publish": "npm publish --access public",
-    "build": "npm run build:core && npm run build:jsonSchema && npm run build:decorator && npm run copy:all:dts",
-    "build:core": "esbuild src/index.js --bundle --minify --sourcemap --format=esm --outfile=dist/index.js",
-    "build:jsonSchema": "esbuild src/jsonSchema.js --bundle --minify --sourcemap --format=esm --outfile=dist/jsonSchema.js",
-    "build:decorator": "esbuild src/decorator.js --bundle --minify --sourcemap --format=esm --outfile=dist/decorator.js",
-    "copy:all:dts": "cp src/*.d.ts dist/",
-    "doc": "typedoc --options typedoc.json"
+    "build": "npm run build:core && npm run build:json-schema && npm run build:decorator && npm run build:aot && npm run build:types",
+    "build:core": "esbuild src/index.ts --bundle --minify --keep-names --sourcemap --format=esm --outfile=dist/index.js",
+    "build:json-schema": "esbuild src/matchers/json-schema.ts --bundle --minify --keep-names --sourcemap --format=esm --outfile=dist/jsonSchema.js",
+    "build:decorator": "esbuild src/decorators/setter-check.ts --bundle --minify --keep-names --sourcemap --format=esm --outfile=dist/decorator.js",
+    "build:types": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node test/test_add_method.ts && node test/resolution.test.ts && node --disallow-code-generation-from-strings test/runtime.test.js && npm run test:types && npm run test:aot && node test/correctness.test.js && npm run test:diff",
+    "bench": "node --expose-gc test/benchmark.js",
+    "doc": "typedoc --options typedoc.json",
+    "test:types": "tsc --noEmit --strict --target ES2022 --module NodeNext --moduleResolution NodeNext test/public-types.ts",
+    "bench:math": "node test/math-benchmark.js",
+    "build:aot": "esbuild src/aot/esbuild.ts --platform=node --bundle --format=esm --external:typescript --sourcemap --outfile=dist/aot/esbuild.js",
+    "test:aot": "node test/aot.test.js",
+    "bench:aot": "node test/aot-benchmark.js",
+    "test:diff": "node test/differential.test.js",
+    "test:gc": "node --expose-gc test/lifecycle-gc.js",
+    "bench:engine": "node test/engine-benchmark.js"
   },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/jyostudio/overload.git"
   },
   "keywords": [
-    "overload"
+    "overload",
+    "typescript",
+    "overload-resolution"
   ],
   "author": "nivk",
   "license": "MIT",
@@ -32,10 +76,25 @@
   },
   "homepage": "https://github.com/jyostudio/overload#readme",
   "devDependencies": {
+    "@types/node": "^22.20.8",
     "ajv": "^8.17.1",
     "ajv-i18n": "^4.2.0",
     "esbuild": "^0.25.8",
+    "magic-string": "^0.30.21",
     "typedoc": "^0.26.11",
-    "typedoc-github-theme": "^0.1.2"
+    "typedoc-github-theme": "^0.1.2",
+    "typescript": "^5.6.3"
+  },
+  "peerDependencies": {
+    "esbuild": ">=0.25 <1",
+    "typescript": ">=5.6 <7"
+  },
+  "peerDependenciesMeta": {
+    "esbuild": {
+      "optional": true
+    },
+    "typescript": {
+      "optional": true
+    }
   }
 }

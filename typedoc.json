@@ -3,9 +3,9 @@
         "typedoc-github-theme"
     ],
     "entryPoints": [
-        "./src/index.d.ts",
-        "./src/jsonSchema.d.ts",
-        "./src/decorator.d.ts"
+        "./src/index.ts",
+        "./src/matchers/json-schema.ts",
+        "./src/decorators/setter-check.ts"
     ],
     "out": "./docs",
     "lang": "zh",

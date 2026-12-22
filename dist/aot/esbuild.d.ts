@@ -2,6 +2,8 @@
  * 在构建阶段分析重载调用，输出统计并保持源码映射。
  */
 import type { Plugin } from "esbuild";
+import { type OverloadFallbackReason } from "./transform.js";
+export type { OverloadFallbackReason } from "./transform.js";
 /** 单次构建的调用点统计。增量构建开始时重新计数。 */
 export interface OverloadReport {
     /** 本轮识别到重载声明或导入的模块数。 */
@@ -16,6 +18,8 @@ export interface OverloadReport {
     crossFile: number;
     /** 识别到但交给原有分派器执行的调用点数。 */
     fallback: number;
+    /** 各回退原因对应的调用点数。所有原因计数之和等于 fallback。 */
+    reasons: Readonly<Record<OverloadFallbackReason, number>>;
 }
 /** 可选的构建范围、统计和调试配置。所有字段均可省略。 */
 export interface OverloadOptions {

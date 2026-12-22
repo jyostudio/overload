@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import overload from '@jyostudio/overload';
+import JSONSchema from '@jyostudio/overload/json-schema';
 assert.ok(global.gc, '请使用 node --expose-gc 启用垃圾回收');
 const retained = [];
 const retainedReaders = [];
@@ -89,3 +90,40 @@ primitive.compile(
 assert.equal(table[0](2), 3);
 primitive.destroy();
 assert.equal(table.length, 0);
+
+// JSONSchema 每个实例使用独立的 Ajv 上下文；销毁重载并释放实例后，规则与校验器可被回收。
+/**
+ * 创建并销毁一个使用 JSONSchema 的重载实例，返回其弱引用。
+ * @param i - 用于生成唯一 $id 的序号。
+ */
+function schemaFixture(i) {
+  const input = {
+    /** 规则标识。 */
+    $id: `https://example.test/overload/gc/${i}`,
+    /** 校验对象类型。 */
+    type: 'object',
+    /** 字段校验规则。 */
+    properties: { value: { type: 'integer', minimum: 0 } },
+    /** 必填字段。 */
+    required: ['value'],
+  };
+  const schema = new JSONSchema(input);
+  const fn = overload([schema], /** 处理签名 [schema] 的测试调用。 */ () => 'ok').compile();
+  assert.equal(fn({ value: i }), 'ok');
+  fn.destroy();
+  return [new WeakRef(schema), new WeakRef(input)];
+}
+const schemaRefs = [];
+for (let i = 0; i < 16; i++) schemaRefs.push(...schemaFixture(i));
+let schemasRemaining = schemaRefs.length;
+for (let i = 0; i < 30 && schemasRemaining; i++) {
+  await new Promise(
+    /** 让出一轮事件循环以触发垃圾回收。 @param resolve - 恢复执行的回调。 */ (resolve) => setImmediate(resolve),
+  );
+  global.gc();
+  schemasRemaining = schemaRefs.filter(
+    /** 检查 JSONSchema 实例或输入规则是否仍被保留。 @param ref - 弱引用。 */ (ref) => ref.deref() !== undefined,
+  ).length;
+}
+assert.equal(schemasRemaining, 0, `JSONSchema 实例及其输入规则应被回收，剩余 ${schemasRemaining}`);
+console.log('JSONSchema per-instance Ajv context garbage collection passed');

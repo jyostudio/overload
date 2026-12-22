@@ -28,6 +28,12 @@ const settings = {
 let instance = 0;
 
 /**
+ * 汇总报告中各回退原因计数。
+ * @param report - 构建报告。
+ */
+const sumReasons = (report) => Object.values(report.reasons).reduce((a, b) => a + b, 0);
+
+/**
  * 打包测试入口，检查源码映射并加载生成的模块。
  * @param entry - 构建入口文件路径。
  * @param options - 插件选项；为空时只执行原生构建。
@@ -115,6 +121,7 @@ for (const minify of [false, true]) {
   assert.equal(safe.report.direct, 5);
   assert.equal(safe.report.guarded, 2);
   assert.ok(safe.report.fallback >= 2);
+  assert.equal(sumReasons(safe.report), safe.report.fallback);
   if (!minify) assert.match(safe.code, /__jyoKernel[1-9]\d*\(3, step\)/);
   for (const { mod } of [native, safe]) {
     assert.deepEqual(mod.values(), [7, 'a:b', 0, -1, 8]);
@@ -150,6 +157,10 @@ for (const minify of [false, true]) {
   assert.equal(guarded.report.direct, 0);
   assert.ok(guarded.report.guarded >= 3);
   assert.ok(guarded.report.fallback >= 2);
+  assert.equal(sumReasons(guarded.report), guarded.report.fallback);
+  assert.ok(guarded.report.reasons['competing-signatures'] >= 1);
+  assert.ok(guarded.report.reasons['no-matching-signature'] >= 1);
+  assert.ok(guarded.report.reasons['runtime-template'] >= 1);
   if (!minify) {
     assert.match(guarded.code, /__jyoGuard\d+\([^)]*\.scale, 3\)/);
     assert.match(guarded.code, /\.dot\((\w+), \1\)/);
@@ -276,6 +287,96 @@ for (const minify of [false, true]) {
     assert.equal(inner(null), -1);
     initial.destroy();
     assert.throws(invoke, /已销毁/);
+  }
+}
+for (const minify of [false, true]) {
+  const file = 'test/fixtures/aot-consumer.ts';
+  const native = await compile(file, null, minify);
+  const optimized = await compile(file, {}, minify);
+  assert.equal(optimized.report.direct, 0);
+  assert.equal(optimized.report.guarded, 15);
+  assert.equal(optimized.report.fallback, 0);
+  assert.equal(sumReasons(optimized.report), optimized.report.fallback);
+  for (const { mod } of [native, optimized]) {
+    assert.equal(mod.namedCall(), 'named:1');
+    assert.equal(mod.renamedCall(), 'aliased:x');
+    assert.equal(mod.defaultCall(), 'default:true');
+    assert.equal(mod.boxCall(), 6);
+    assert.equal(mod.reBoxCall(), 'box:a');
+    assert.equal(mod.aliasDefaultCall(), 5);
+    assert.equal(mod.widgetCall(), 4);
+    assert.equal(mod.helperCall(), 4);
+    assert.equal(mod.barrelWidgetCall(), 6);
+    assert.deepEqual(mod.barrelCalls(), ['named:2', 'aliased:y', 8, 'box:z', 'default:false', 3]);
+  }
+  const { exposed } = optimized.mod;
+  const previousScore = exposed.Box.score;
+  exposed.Box.score = function (n) {
+    assert.equal(this, exposed.Box);
+    return n + 100;
+  };
+  assert.equal(optimized.mod.boxCall(), 103);
+  exposed.Box.score = previousScore;
+  assert.equal(optimized.mod.boxCall(), 6);
+  exposed.named.destroy();
+  assert.throws(optimized.mod.namedCall, /已销毁/);
+  // 桶重导出指向同一运行时函数，销毁后通过另一别名调用同样会被拒绝。
+  assert.throws(optimized.mod.barrelCalls, /已销毁/);
+  const typedFile = 'test/fixtures/aot-typed.ts';
+  const typedNative = await compile(typedFile, null, minify);
+  const typed = await compile(typedFile, {}, minify);
+  assert.equal(typed.report.direct, 0);
+  assert.equal(typed.report.guarded, 6);
+  assert.equal(typed.report.fallback, 0);
+  assert.equal(sumReasons(typed.report), typed.report.fallback);
+  for (const { mod } of [typedNative, typed]) {
+    assert.equal(mod.viaParam(3), 'n:3');
+    assert.equal(mod.viaParam('x'), 's:x');
+    assert.equal(mod.viaAnnotation(), 'n:2');
+    assert.equal(mod.viaAs('ok'), 's:ok');
+    assert.equal(mod.viaAs(5), 'n:5');
+    assert.equal(mod.viaReturn(), 's:ok:n:41');
+    assert.equal(mod.viaLet(), 'n:5');
+  }
+  const unsupportedFile = 'test/fixtures/aot-unsupported.ts';
+  const unsupportedNative = await compile(unsupportedFile, null, minify);
+  const unsupported = await compile(unsupportedFile, {}, minify);
+  assert.equal(unsupported.report.direct, 0);
+  assert.equal(unsupported.report.guarded, 0);
+  assert.equal(unsupported.report.fallback, 6);
+  assert.equal(unsupported.report.reasons['optional-chain'], 1);
+  assert.equal(unsupported.report.reasons['explicit-type-arguments'], 1);
+  assert.equal(unsupported.report.reasons['spread-argument'], 1);
+  assert.equal(unsupported.report.reasons['unknown-argument-type'], 2);
+  assert.equal(unsupported.report.reasons['runtime-template'], 1);
+  assert.equal(sumReasons(unsupported.report), unsupported.report.fallback);
+  for (const { mod } of [unsupportedNative, unsupported]) {
+    assert.equal(mod.optionalCall(2), 'n:2');
+    assert.equal(mod.genericCall(3), 'n:3');
+    assert.equal(mod.spreadCall([4]), 'n:4');
+    assert.equal(mod.unknownArg('a'), 's:a');
+    assert.equal(mod.unknownArg(5), 'n:5');
+    assert.equal(mod.propertyArg({ n: 6 }), 'n:6');
+    assert.equal(mod.templateCall(7), 8);
+  }
+  const shadowedFile = 'test/fixtures/aot-shadowed.ts';
+  const shadowed = await compile(shadowedFile, {}, minify);
+  assert.equal(shadowed.report.direct, 0);
+  assert.equal(shadowed.report.guarded, 0);
+  assert.equal(shadowed.report.fallback, 1);
+  assert.equal(shadowed.report.reasons['shadowed-intrinsics'], 1);
+  assert.equal(shadowed.mod.call(2), 4);
+  // 命名空间导入与 `export default <表达式>` 不在支持矩阵内，保持原调用且运行时正确。
+  const namespaceFile = 'test/fixtures/aot-namespace.ts';
+  const namespaceNative = await compile(namespaceFile, null, minify);
+  const namespace = await compile(namespaceFile, {}, minify);
+  assert.equal(namespace.report.direct, 0);
+  assert.equal(namespace.report.guarded, 0);
+  assert.equal(namespace.report.fallback, 0);
+  for (const { mod } of [namespaceNative, namespace]) {
+    assert.equal(mod.namespaceCall(), 'named:1');
+    assert.equal(mod.namespaceHelperCall(), 'box:a');
+    assert.equal(mod.defaultExprCall(), 3);
   }
 }
 const skip = await compile(js, {

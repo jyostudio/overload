@@ -7,22 +7,6 @@ import localize from "ajv-i18n/localize/zh";
 import { INNER_TYPE_FN, INNER_THROW_FN } from "../constants.js";
 
 /**
- * 全错误校验器：用于生成完整的错误信息。
- */
-const ajvFull = new Ajv({
-  /** 是否收集全部错误；快速检查关闭此项，详细诊断开启此项。 */
-  allErrors: true,
-});
-
-/**
- * 快速校验器：只返回布尔结果，用于类型匹配的热路径。
- */
-const ajvFast = new Ajv({
-  /** 是否收集全部错误；快速检查关闭此项，详细诊断开启此项。 */
-  allErrors: false,
-});
-
-/**
  * 可作为重载参数类型的 JSON Schema 校验器。
  */
 export default class JSONSchema<T extends Record<string, any> = Record<string, any>> {
@@ -48,6 +32,16 @@ export default class JSONSchema<T extends Record<string, any> = Record<string, a
     }
 
     try {
+      // 每个 JSONSchema 实例持有独立的 Ajv 上下文：相同 $id 的规则互不冲突，
+      // $ref 解析不会串扰到其他实例，实例释放后编译结果也可以被回收。
+      const ajvFast = new Ajv({
+        /** 是否收集全部错误；快速检查关闭此项，详细诊断开启此项。 */
+        allErrors: false,
+      });
+      const ajvFull = new Ajv({
+        /** 是否收集全部错误；快速检查关闭此项，详细诊断开启此项。 */
+        allErrors: true,
+      });
       this.#validateFast = ajvFast.compile(def as Record<string, any>);
       this.#validateFull = ajvFull.compile(def as Record<string, any>);
     } catch (cause) {

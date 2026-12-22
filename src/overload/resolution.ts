@@ -195,7 +195,7 @@ function compareConversions(
  * @returns 左侧更具体返回 1，右侧更具体返回 -1，否则返回 0。
  */
 function compareSpecificity(a: Candidate, b: Candidate): number {
-  const length = a.effectiveTypes.length;
+  const length = Math.min(a.effectiveTypes.length, b.effectiveTypes.length);
   let aHasLessSpecific = false;
   let bHasLessSpecific = false;
   let aHasMoreSpecific = false;
@@ -214,7 +214,14 @@ function compareSpecificity(a: Candidate, b: Candidate): number {
     }
   }
 
-  if (length === 0 && a.restElementType && b.restElementType) {
+  // 零个剩余实参时，展开形候选的 effectiveTypes 里没有剩余元素位置；
+  // 仍需比较双方声明的剩余参数元素类型，避免 Number 与 Object 被误判为平局。
+  if (
+    a.restElementCount === 0 &&
+    b.restElementCount === 0 &&
+    a.restElementType &&
+    b.restElementType
+  ) {
     if (typeMoreSpecific(a.restElementType, b.restElementType)) return 1;
     if (typeMoreSpecific(b.restElementType, a.restElementType)) return -1;
   }

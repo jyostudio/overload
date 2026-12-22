@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import overload, { NO_CONVERSION } from '@jyostudio/overload';
+import './decorator.test.js';
+import './json-schema.test.js';
 for (const finish of [
   /** 检查匹配和转换结果。 @param x - 待检查的输入值。 */ (x) => x,
   /** 检查匹配和转换结果。 @param x - 待检查的输入值。 */ (x) => x.compile(),

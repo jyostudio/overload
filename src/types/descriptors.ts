@@ -273,12 +273,15 @@ export function isValidTypeDescriptor(desc: unknown): desc is TypeDescriptor {
 
   if (typeof desc === "function") return true;
   if (Array.isArray(desc))
-    return desc.every(
-      /**
-       * 验证联合类型的每个成员。
-       * @param item - 当前数组元素或联合成员。
-       */
-      (item) => isValidTypeDescriptor(item),
+    return (
+      desc.length > 0 &&
+      desc.every(
+        /**
+         * 验证联合类型的每个成员。
+         * @param item - 当前数组元素或联合成员。
+         */
+        (item) => isValidTypeDescriptor(item),
+      )
     );
 
   if (typeof desc === "object") {

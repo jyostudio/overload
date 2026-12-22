@@ -155,3 +155,75 @@ const choose = overload(
 const subtype: number = choose(new Derived());
 const base: string = choose(new Vec());
 const fallback: boolean = choose(2);
+
+import JSONSchema from '@jyostudio/overload/json-schema';
+import { checkSetterType, lazyCheckSetterType } from '@jyostudio/overload/decorator';
+
+const schema = new JSONSchema<{ foo: number }>({
+  /** 形参或校验字段声明的类型。 */
+  type: 'object',
+  /** 各字段的校验规则。 */
+  properties: {
+    /** 必填数字字段。 */
+    foo: {
+      /** 形参或校验字段声明的类型。 */
+      type: 'number',
+    },
+  },
+  /** 不允许缺失的字段名称。 */
+  required: ['foo'],
+});
+const schemaTyped: JSONSchema<{ foo: number }> = schema;
+const schemaMatch: string = overload(
+  [schema],
+  /** 处理签名 [schema] 的测试调用。 */ () => 'schema',
+)({ foo: 1 });
+
+const eagerDecorator: ReturnType<typeof checkSetterType> = checkSetterType(Number);
+const lazyDecorator: ReturnType<typeof lazyCheckSetterType> = lazyCheckSetterType(() => String);
+const eagerWrapped: (this: unknown, ...args: any[]) => any = eagerDecorator(
+  /** 测试用原始设置器。 @param value - 待写入的值。 */ function (this: unknown, value: number) {
+    void value;
+  },
+  {},
+);
+const lazyWrapped: (this: unknown, ...args: any[]) => any = lazyDecorator(
+  /** 测试用原始设置器。 @param value - 待写入的值。 */ function (this: unknown, value: string) {
+    void value;
+  },
+  {},
+);
+
+class DecoratedBox {
+  /** 当前保存的数值。 */
+  value = 0;
+
+  /** 写入数值。 */
+  @checkSetterType(Number)
+  set current(v: number) {
+    this.value = v;
+  }
+
+  /** 写入文本。 */
+  @lazyCheckSetterType(() => String)
+  set label(v: string) {
+    this.value = v === null ? 0 : Number(v);
+  }
+}
+const decoratedBox = new DecoratedBox();
+decoratedBox.current = 1;
+decoratedBox.label = 'x';
+
+import type { OverloadFallbackReason } from '@jyostudio/overload/esbuild';
+const reason: OverloadFallbackReason = 'unknown-argument-type';
+const reportPlugin: Plugin = aot({
+  /**
+   * 检查构建报告中的回退原因字段类型。
+   * @param report - 本轮构建统计。
+   */
+  onReport(report) {
+    const reasons: Readonly<Record<OverloadFallbackReason, number>> = report.reasons;
+    const count: number = reasons[reason];
+    return count;
+  },
+});

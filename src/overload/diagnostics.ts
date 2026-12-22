@@ -4,7 +4,8 @@
 
 import type { Signature } from "./parameters.js";
 import type { Candidate } from "./resolution.js";
-import type { TypeDescriptor } from "../types/descriptors.js";
+import { ARRAY_ELEMENT } from "../types/descriptors.js";
+import type { ArrayOfDescriptor, TypeDescriptor } from "../types/descriptors.js";
 import { typeName, valueTypeName, collectExtraInfo } from "../types/type-system.js";
 
 /** 参数匹配失败的位置与预期类型，用于生成诊断。 */
@@ -13,6 +14,38 @@ export interface Failure {
   index: number;
   /** 该位置声明的目标类型。 */
   expected: TypeDescriptor;
+}
+
+/**
+ * 判断两个预期类型是否相同，用于合并同一参数位置上的重复失败记录。
+ * 联合类型与内部数组描述符按结构递归比较，类与匹配器按引用比较。
+ * @param a - 左侧预期类型描述符。
+ * @param b - 右侧预期类型描述符。
+ * @returns 两个描述符表示相同的预期类型时为 true。
+ */
+function sameExpectation(a: TypeDescriptor, b: TypeDescriptor): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!sameExpectation(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (
+    a &&
+    b &&
+    typeof a === "object" &&
+    typeof b === "object" &&
+    ARRAY_ELEMENT in a &&
+    ARRAY_ELEMENT in b
+  ) {
+    return sameExpectation(
+      (a as ArrayOfDescriptor)[ARRAY_ELEMENT],
+      (b as ArrayOfDescriptor)[ARRAY_ELEMENT],
+    );
+  }
+  return false;
 }
 
 /**
@@ -38,7 +71,17 @@ export function throwResolutionError(
   ) {
     throw new Error(`方法 (匿名) 不存在 ${args.length} 个参数的重载。`);
   }
-  const lines = failures.map(
+  // 多个签名可能在同一参数位置声明相同的目标类型，只保留首次失败记录。
+  const unique: Failure[] = [];
+  for (const failure of failures) {
+    if (
+      !unique.some(
+        (seen) => seen.index === failure.index && sameExpectation(seen.expected, failure.expected),
+      )
+    )
+      unique.push(failure);
+  }
+  const lines = unique.map(
     /**
      * 将一条失败记录格式化为中文诊断。
      * @param input - 本次失败的实参位置及预期描述符。

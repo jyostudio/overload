@@ -1126,6 +1126,30 @@ function literal(expr) {
   if (ts.isPrefixUnaryExpression(expr) && ts.isNumericLiteral(expr.operand) && (expr.operator === ts.SyntaxKind.MinusToken || expr.operator === ts.SyntaxKind.PlusToken))
     return "Number";
 }
+var FALLBACK_REASONS = [
+  "optional-chain",
+  "explicit-type-arguments",
+  "spread-argument",
+  "competing-signatures",
+  "unknown-argument-type",
+  "no-matching-signature",
+  "before-declaration",
+  "declaration-internal",
+  "runtime-template",
+  "shadowed-intrinsics"
+];
+var TYPE_ANNOTATIONS = {
+  [ts.SyntaxKind.NumberKeyword]: "Number",
+  [ts.SyntaxKind.StringKeyword]: "String",
+  [ts.SyntaxKind.BooleanKeyword]: "Boolean",
+  [ts.SyntaxKind.BigIntKeyword]: "BigInt",
+  [ts.SyntaxKind.SymbolKeyword]: "Symbol"
+};
+function simpleType(type) {
+  if (!type) return;
+  while (ts.isParenthesizedTypeNode(type)) type = type.type;
+  return TYPE_ANNOTATIONS[type.kind];
+}
 function chain(expr, factories, allowed) {
   if (!ts.isCallExpression(expr) || expr.questionDotToken || expr.arguments.length || !ts.isPropertyAccessExpression(expr.expression) || expr.expression.name.text !== "compile")
     return;
@@ -1167,12 +1191,22 @@ function exportsOf(text, loader, id) {
       factories.add(s.importClause.name.text);
     if (ts.isClassDeclaration(s) && s.name) allowed.add(s.name.text);
   }
+  const consts = /* @__PURE__ */ new Map();
+  const classes = /* @__PURE__ */ new Map();
+  for (const s of file.statements) {
+    if (ts.isVariableStatement(s) && s.declarationList.flags & ts.NodeFlags.Const && s.declarationList.declarations.length === 1) {
+      const d = s.declarationList.declarations[0];
+      if (ts.isIdentifier(d.name) && d.initializer) consts.set(d.name.text, d.initializer);
+    } else if (ts.isClassDeclaration(s) && s.name && !ts.getDecorators(s)?.length) {
+      classes.set(s.name.text, s);
+    }
+  }
   const out = [];
-  function record(name, init, member) {
+  function record(name, localName, init, member) {
     const branches = chain(init, factories, allowed);
     if (branches)
       out.push({
-        /** 模块导出的重载常量名或类名。 */
+        /** 模块对外导出的名称；默认导出使用 "default"。 */
         name,
         /** 类静态字段名；顶层重载常量不设置此项。 */
         member,
@@ -1185,18 +1219,80 @@ function exportsOf(text, loader, id) {
           (b) => b.types
         ),
         /** 区分同名模块导出和静态字段的唯一标识。 */
-        id: id + ":" + name + (member ? "." + member : "")
+        id: id + ":" + localName + (member ? "." + member : ""),
+        /** 导出别名背后的本地声明名。 */
+        localName
       });
+  }
+  function recordClass(name, localName, cls) {
+    for (const m of cls.members) {
+      if (ts.isPropertyDeclaration(m) && ts.isIdentifier(m.name) && m.initializer && hasModifier(m, ts.SyntaxKind.StaticKeyword) && !ts.getDecorators(m)?.length)
+        record(name, localName, m.initializer, m.name.text);
+    }
+  }
+  function recordLocal(name, localName) {
+    const init = consts.get(localName);
+    if (init) {
+      record(name, localName, init);
+      return;
+    }
+    const cls = classes.get(localName);
+    if (cls) recordClass(name, localName, cls);
   }
   for (const s of file.statements) {
     if (ts.isVariableStatement(s) && hasModifier(s, ts.SyntaxKind.ExportKeyword) && s.declarationList.flags & ts.NodeFlags.Const && s.declarationList.declarations.length === 1) {
       const d = s.declarationList.declarations[0];
-      if (d.initializer && ts.isIdentifier(d.name)) record(d.name.text, d.initializer);
-    } else if (ts.isClassDeclaration(s) && s.name && hasModifier(s, ts.SyntaxKind.ExportKeyword)) {
-      for (const m of s.members) {
-        if (ts.isPropertyDeclaration(m) && ts.isIdentifier(m.name) && m.initializer && hasModifier(m, ts.SyntaxKind.StaticKeyword))
-          record(s.name.text, m.initializer, m.name.text);
+      if (d.initializer && ts.isIdentifier(d.name)) record(d.name.text, d.name.text, d.initializer);
+    } else if (ts.isClassDeclaration(s) && s.name && !ts.getDecorators(s)?.length && (hasModifier(s, ts.SyntaxKind.ExportKeyword) || hasModifier(s, ts.SyntaxKind.DefaultKeyword))) {
+      const name = hasModifier(s, ts.SyntaxKind.DefaultKeyword) ? "default" : s.name.text;
+      recordClass(name, s.name.text, s);
+    } else if (ts.isExportDeclaration(s) && !s.isTypeOnly) {
+      if (s.moduleSpecifier && ts.isStringLiteral(s.moduleSpecifier)) {
+        const path = s.moduleSpecifier.text;
+        if (!s.exportClause) {
+          out.push({
+            /** 星号重导出占位，由构建插件展开目标模块的全部具名导出。 */
+            name: "*",
+            /** 所有固定签名的参数类型名；重导出解析前为空。 */
+            types: [],
+            /** 尚未解析的模块重导出标记。 */
+            id: "",
+            /** 目标模块路径与星号标记。 */
+            reExport: {
+              /** 被重导出的相对模块路径。 */
+              path,
+              /** 被重导出的导出名；`*` 表示全部具名成员。 */
+              imported: "*"
+            }
+          });
+        } else if (ts.isNamedExports(s.exportClause)) {
+          for (const n2 of s.exportClause.elements) {
+            if (n2.isTypeOnly) continue;
+            out.push({
+              /** 当前模块对外使用的导出名。 */
+              name: n2.name.text,
+              /** 所有固定签名的参数类型名；重导出解析前为空。 */
+              types: [],
+              /** 尚未解析的模块重导出标记。 */
+              id: "",
+              /** 目标模块路径与导入名。 */
+              reExport: {
+                /** 被重导出的相对模块路径。 */
+                path,
+                /** 被重导出的导出名。 */
+                imported: (n2.propertyName ?? n2.name).text
+              }
+            });
+          }
+        }
+      } else if (s.exportClause && ts.isNamedExports(s.exportClause)) {
+        for (const n2 of s.exportClause.elements) {
+          if (n2.isTypeOnly) continue;
+          recordLocal(n2.name.text, (n2.propertyName ?? n2.name).text);
+        }
       }
+    } else if (ts.isExportAssignment(s) && !s.isExportEquals && ts.isIdentifier(s.expression)) {
+      recordLocal("default", s.expression.text);
     }
   }
   return out;
@@ -1208,6 +1304,15 @@ function importsOf(text, loader) {
     if (!ts.isImportDeclaration(s) || !ts.isStringLiteral(s.moduleSpecifier) || !s.moduleSpecifier.text.startsWith(".") || !s.importClause || s.importClause.isTypeOnly)
       continue;
     const names = s.importClause.namedBindings;
+    if (s.importClause.name)
+      list.push({
+        /** 依赖的模块路径。 */
+        path: s.moduleSpecifier.text,
+        /** 被导入的默认导出名。 */
+        name: "default",
+        /** 导入名称在调用方文件中的本地绑定名。 */
+        local: s.importClause.name.text
+      });
     if (names && ts.isNamedImports(names))
       for (const n2 of names.elements) {
         if (!n2.isTypeOnly)
@@ -1227,6 +1332,7 @@ function transform(text, loader, imports = [], exports = [], profile = false) {
   const file = ts.createSourceFile("input." + loader, text, ts.ScriptTarget.Latest, true, kinds[loader]);
   const bindings = /* @__PURE__ */ new Map();
   const refs = /* @__PURE__ */ new Map();
+  const declarations = /* @__PURE__ */ new Map();
   const calls = [];
   let dynamicScope = false;
   visit(
@@ -1247,6 +1353,9 @@ function transform(text, loader, imports = [], exports = [], profile = false) {
       refs.set(n2.text, list);
       if ((ts.isVariableDeclaration(p) || ts.isBindingElement(p) || ts.isParameter(p) || ts.isClassDeclaration(p) || ts.isClassExpression(p) || ts.isFunctionDeclaration(p) || ts.isFunctionExpression(p) || ts.isImportClause(p) || ts.isImportSpecifier(p) || ts.isNamespaceImport(p) || ts.isImportEqualsDeclaration(p) || ts.isEnumDeclaration(p) || ts.isModuleDeclaration(p)) && p.name === n2) {
         bindings.set(n2.text, (bindings.get(n2.text) ?? 0) + 1);
+        const list2 = declarations.get(n2.text) ?? [];
+        list2.push(p);
+        declarations.set(n2.text, list2);
       }
     }
   );
@@ -1359,13 +1468,13 @@ function transform(text, loader, imports = [], exports = [], profile = false) {
        * 查找声明此本地别名的导入语句。
        * @param s - 准备检查的顶层语句。
        */
-      (s) => ts.isImportDeclaration(s) && !!s.importClause?.namedBindings && ts.isNamedImports(s.importClause.namedBindings) && s.importClause.namedBindings.elements.some(
+      (s) => ts.isImportDeclaration(s) && !!s.importClause && !s.importClause.isTypeOnly && (s.importClause.name?.text === entry.local || !!s.importClause.namedBindings && ts.isNamedImports(s.importClause.namedBindings) && s.importClause.namedBindings.elements.some(
         /**
          * 匹配调用文件使用的导入名称。
          * @param n - 导入声明中的一个名称绑定。
          */
-        (n2) => n2.name.text === entry.local
-      )
+        (n2) => !n2.isTypeOnly && n2.name.text === entry.local
+      ))
     );
     if (!decl) continue;
     const key = entry.local + (entry.member ? "." + entry.member : "");
@@ -1379,10 +1488,10 @@ function transform(text, loader, imports = [], exports = [], profile = false) {
         /** 按参数位置排列的类型名称。 */
         types: types.map(
           /**
-           * 将提供方类名替换为调用方别名。
+           * 将提供方本地类名替换为调用方导入后的本地名称。
            * @param t - 提供方使用的类型名。
            */
-          (t) => t === entry.name ? entry.local : t
+          (t) => t === (entry.localName ?? entry.name) ? entry.local : t
         ),
         /** 注册时的实现表达式，保留原词法作用域。 */
         impl: decl.moduleSpecifier
@@ -1417,14 +1526,82 @@ function transform(text, loader, imports = [], exports = [], profile = false) {
       }
     );
   }
+  function annotationOf(arg) {
+    for (let scope = arg.parent; scope; scope = scope.parent) {
+      if (ts.isBlock(scope) || ts.isModuleBlock(scope) || ts.isSourceFile(scope)) {
+        for (const statement of scope.statements) {
+          if (ts.isVariableStatement(statement)) {
+            for (const d of statement.declarationList.declarations) {
+              if (ts.isIdentifier(d.name) && d.name.text === arg.text) return simpleType(d.type);
+            }
+          } else if (ts.isFunctionDeclaration(statement) && statement.name?.text === arg.text) {
+            return;
+          } else if (ts.isClassDeclaration(statement) && statement.name?.text === arg.text) {
+            return;
+          } else if (ts.isImportDeclaration(statement) && statement.importClause) {
+            if (statement.importClause.name?.text === arg.text) return;
+            const names = statement.importClause.namedBindings;
+            if (names && ts.isNamespaceImport(names) && names.name.text === arg.text) return;
+            if (names && ts.isNamedImports(names) && names.elements.some((n2) => n2.name.text === arg.text))
+              return;
+          } else if (ts.isEnumDeclaration(statement) && statement.name.text === arg.text) {
+            return;
+          }
+        }
+      } else if (ts.isFunctionLike(scope)) {
+        const parameters = scope.parameters;
+        if (parameters) {
+          for (const p of parameters) {
+            if (ts.isIdentifier(p.name) && p.name.text === arg.text) return simpleType(p.type);
+          }
+        }
+      } else if (ts.isCatchClause(scope)) {
+        const variable = scope.variableDeclaration;
+        if (variable && ts.isIdentifier(variable.name) && variable.name.text === arg.text)
+          return simpleType(variable.type);
+      } else if (ts.isForStatement(scope) || ts.isForInStatement(scope) || ts.isForOfStatement(scope)) {
+        const init = scope.initializer;
+        if (init && ts.isVariableDeclarationList(init)) {
+          for (const d of init.declarations) {
+            if (ts.isIdentifier(d.name) && d.name.text === arg.text) return simpleType(d.type);
+          }
+        }
+      }
+    }
+  }
+  function returnAnnotation(callee) {
+    if (!ts.isIdentifier(callee)) return;
+    const decls = declarations.get(callee.text);
+    if (decls?.length !== 1 || !unique(callee.text)) return;
+    const decl = decls[0];
+    if (ts.isFunctionDeclaration(decl) || ts.isFunctionExpression(decl)) return simpleType(decl.type);
+    if (ts.isVariableDeclaration(decl) && decl.initializer) {
+      const init = decl.initializer;
+      if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) return simpleType(init.type);
+    }
+  }
   function infer(arg) {
+    while (ts.isParenthesizedExpression(arg) || ts.isNonNullExpression(arg)) arg = arg.expression;
+    if (ts.isAsExpression(arg) || ts.isTypeAssertionExpression(arg)) return simpleType(arg.type);
     const primitive = literal(arg);
     if (primitive) return primitive;
+    if (ts.isCallExpression(arg)) {
+      const result = returnAnnotation(arg.expression);
+      if (result) return result;
+    }
     if (ts.isNewExpression(arg) && ts.isIdentifier(arg.expression) && classes.has(arg.expression.text))
       return arg.expression.text;
     if (!ts.isIdentifier(arg)) return;
     const init = initializer(arg);
-    if (init && init.end < arg.pos && (literal(init) || ts.isNewExpression(init))) return infer(init);
+    if (init && init.end < arg.pos) {
+      if (literal(init) || ts.isNewExpression(init)) return infer(init);
+      if (ts.isCallExpression(init) || ts.isAsExpression(init) || ts.isTypeAssertionExpression(init)) {
+        const fromInit = infer(init);
+        if (fromInit) return fromInit;
+      }
+    }
+    const annotation = annotationOf(arg);
+    if (annotation) return annotation;
     for (let scope = arg.parent; scope; scope = scope.parent) {
       if (!ts.isFunctionLike(scope)) continue;
       if (!ts.isArrowFunction(scope) && !ts.isFunctionExpression(scope)) return;
@@ -1458,6 +1635,15 @@ function transform(text, loader, imports = [], exports = [], profile = false) {
     }
   }
   const code = new MagicString(text);
+  const reasons = Object.fromEntries(
+    FALLBACK_REASONS.map(
+      /**
+       * 初始化每种回退原因的计数。
+       * @param reason - 回退原因名称。
+       */
+      (reason) => [reason, 0]
+    )
+  );
   let serial = 0, direct = 0, guarded = 0, fallback = 0, linked = 0, crossFile = 0;
   function fresh(prefix) {
     let name;
@@ -1493,12 +1679,18 @@ function transform(text, loader, imports = [], exports = [], profile = false) {
     const data = target.remote ? `[${JSON.stringify(target.remote)}, read, fast]` : "[null, read, fast]";
     code.appendLeft(open.end, `${JSON.stringify(AOT_LINK)}, (fn, read, fast) => ${table}.set(fn, ${data})`);
   }
+  const linkedTargets = /* @__PURE__ */ new Set();
   for (const e of exports) {
-    const target = targets.get(e.name + (e.member ? "." + e.member : ""));
+    if (e.reExport) continue;
+    const localName = e.localName ?? e.name;
+    const key = localName + (e.member ? "." + e.member : "");
+    if (linkedTargets.has(key)) continue;
+    const target = targets.get(key);
     if (!target?.init || target.private) continue;
     target.remote = e.id;
     target.registry = sharedTable();
     link(target, target.registry);
+    linkedTargets.add(key);
     linked++;
   }
   function guard(target, branch) {
@@ -1581,8 +1773,18 @@ function transform(text, loader, imports = [], exports = [], profile = false) {
     const target = targets.get(key);
     if (!target) continue;
     fallback++;
-    if (call.questionDotToken || call.typeArguments || callee.flags & ts.NodeFlags.OptionalChain || call.arguments.some(ts.isSpreadElement))
+    if (call.questionDotToken || callee.flags & ts.NodeFlags.OptionalChain) {
+      reasons["optional-chain"]++;
       continue;
+    }
+    if (call.typeArguments) {
+      reasons["explicit-type-arguments"]++;
+      continue;
+    }
+    if (call.arguments.some(ts.isSpreadElement)) {
+      reasons["spread-argument"]++;
+      continue;
+    }
     const peers = target.branches.filter(
       /**
        * 筛选实参数量相同的竞争分支。
@@ -1602,8 +1804,10 @@ function transform(text, loader, imports = [], exports = [], profile = false) {
          */
         (t) => !primitives.has(t)
       )
-    ))
+    )) {
+      reasons["competing-signatures"]++;
       continue;
+    }
     const inferred = call.arguments.map(infer);
     const branch = target.branches.find(
       /**
@@ -1619,14 +1823,25 @@ function transform(text, loader, imports = [], exports = [], profile = false) {
         (t, i) => inferred[i] === t
       )
     );
-    if (!branch) continue;
-    if (call.pos < target.statement.pos) continue;
-    if (target.private && call.end <= target.statement.end) continue;
+    if (!branch) {
+      reasons[inferred.some((t) => t === void 0) ? "unknown-argument-type" : "no-matching-signature"]++;
+      continue;
+    }
+    if (call.pos < target.statement.pos) {
+      reasons["before-declaration"]++;
+      continue;
+    }
+    if (target.private && call.end <= target.statement.end) {
+      reasons["declaration-internal"]++;
+      continue;
+    }
     if (call.end <= target.statement.end) {
       let parent = call.parent;
       while (parent && !ts.isFunctionLike(parent)) parent = parent.parent;
-      if (!parent || !(ts.isArrowFunction(parent) || ts.isFunctionExpression(parent)) || !callbacks.has(parent))
+      if (!parent || !(ts.isArrowFunction(parent) || ts.isFunctionExpression(parent)) || !callbacks.has(parent)) {
+        reasons["declaration-internal"]++;
         continue;
+      }
     }
     const certain = call.arguments.every(
       /**
@@ -1656,10 +1871,14 @@ function transform(text, loader, imports = [], exports = [], profile = false) {
       direct++;
     } else {
       const [first, second] = branch.types;
-      if (target.branches.length === 1 && branch.types.length === 2 && first === second && (first === "Number" || classes.has(first)))
+      if (target.branches.length === 1 && branch.types.length === 2 && first === second && (first === "Number" || classes.has(first))) {
+        reasons["runtime-template"]++;
         continue;
-      if (bindings.has("Reflect") || bindings.has("WeakMap") || profile && (bindings.has("globalThis") || bindings.has("Symbol")))
+      }
+      if (bindings.has("Reflect") || bindings.has("WeakMap") || profile && (bindings.has("globalThis") || bindings.has("Symbol"))) {
+        reasons["shadowed-intrinsics"]++;
         continue;
+      }
       const name = guard(target, branch);
       const open = call.getChildren(file).find(
         /**
@@ -1690,7 +1909,9 @@ function transform(text, loader, imports = [], exports = [], profile = false) {
     /** 跨文件守卫调用点数，已包含在 guarded 中。 */
     crossFile,
     /** 当前模块中已建立跨文件运行时绑定的声明数。 */
-    linked
+    linked,
+    /** 各回退原因对应的调用点数，总和等于 fallback。 */
+    reasons
   };
 }
 
@@ -1711,19 +1932,22 @@ function overloadPlugin(options = {}) {
      */
     setup(build) {
       let report;
+      let reasons;
       const bundle = !!build.initialOptions.bundle;
       const ids = /* @__PURE__ */ new Map();
+      const rawProviders = /* @__PURE__ */ new Map();
       const providers = /* @__PURE__ */ new Map();
+      const dependencies = /* @__PURE__ */ new Map();
       const eligible = (path) => !/[\\/]node_modules[\\/]/.test(path) && !/\.d\.[cm]?ts$/.test(path) && (!include || test(include, path)) && (!exclude || !test(exclude, path));
       function loaderOf(path) {
         const ext = extname(path);
         const loader = build.initialOptions.loader?.[ext] ?? ext.slice(1).replace(/^[cm]/, "");
         if (loader === "js" || loader === "ts" || loader === "jsx" || loader === "tsx") return loader;
       }
-      function inspect(path, source) {
-        if (!providers.has(path)) {
+      function rawInspect(path, source) {
+        if (!rawProviders.has(path)) {
           if (!ids.has(path)) ids.set(path, String(ids.size));
-          providers.set(
+          rawProviders.set(
             path,
             /**
              * 按加载器筛选并解析提供方源码。
@@ -1733,13 +1957,83 @@ function overloadPlugin(options = {}) {
               const loader = loaderOf(path);
               if (!loader || !eligible(path)) return [];
               const text = source ?? await readFile(path, "utf8");
-              if (!text.includes("@jyostudio/overload") || !text.includes("compile") || /[#@]\s*sourceMappingURL=/.test(text))
-                return [];
+              if (/[#@]\s*sourceMappingURL=/.test(text)) return [];
+              const mayDeclare = text.includes("@jyostudio/overload") && text.includes("compile");
+              const mayExportBindings = /\bexport\s*(?:\{[^}]*\}|default\b)/.test(text) || /\bexport\s*\*\s*(?:as\s+\w+\s*)?from\s*['"]/.test(text);
+              if (!mayDeclare && !mayExportBindings) return [];
               return exportsOf(text, loader, ids.get(path));
             })()
           );
         }
-        return providers.get(path);
+        return rawProviders.get(path);
+      }
+      function resolve(path, chain2, source) {
+        const cached = providers.get(path);
+        if (cached) return cached;
+        const pending = (async () => {
+          const raw = await rawInspect(path, source);
+          const out = [];
+          const deps = /* @__PURE__ */ new Set();
+          let cyclic = false;
+          for (const entry of raw) {
+            if (!entry.reExport) {
+              out.push(entry);
+              continue;
+            }
+            const { path: spec, imported } = entry.reExport;
+            if (!spec.startsWith(".")) continue;
+            const result = await build.resolve(spec, {
+              /** 触发模块解析的导入方式。 */
+              kind: "import-statement",
+              /** 发起重导出的源码文件绝对路径。 */
+              importer: path,
+              /** 解析相对路径时使用的基准目录。 */
+              resolveDir: dirname(path),
+              /** 区分磁盘文件和插件虚拟模块的命名空间。 */
+              namespace: "file"
+            });
+            if (result.errors.length || result.external || result.namespace !== "file" || !eligible(result.path))
+              continue;
+            if (chain2.includes(result.path)) {
+              cyclic = true;
+              continue;
+            }
+            deps.add(result.path);
+            const nested = await resolve(result.path, [...chain2, result.path]);
+            for (const dep of dependencies.get(result.path) ?? []) deps.add(dep);
+            for (const item of nested) {
+              if (imported === "*") {
+                if (item.name === "default") continue;
+                out.push(item);
+              } else if (item.name === imported) {
+                out.push({
+                  ...item,
+                  /** 当前模块对外使用的导出名。 */
+                  name: entry.name,
+                  /** 原始提供方模块中的本地声明名。 */
+                  localName: item.localName ?? item.name
+                });
+              }
+            }
+          }
+          dependencies.set(path, deps);
+          return { out, cyclic };
+        })();
+        const resolved = pending.then(
+          /**
+           * 循环重导出不写入全局缓存，避免其他入口读到不完整的结果。
+           * @param value - 本次解析结果及是否存在循环标记。
+           */
+          ({ out, cyclic }) => {
+            if (cyclic) providers.delete(path);
+            return out;
+          }
+        );
+        providers.set(path, resolved);
+        return resolved;
+      }
+      function inspect(path, source) {
+        return resolve(path, [path], source);
       }
       build.onResolve(
         {
@@ -1772,7 +2066,18 @@ function overloadPlugin(options = {}) {
       build.onStart(
         /** 清空上轮分析并重置统计。 */
         () => {
+          rawProviders.clear();
           providers.clear();
+          dependencies.clear();
+          reasons = Object.fromEntries(
+            FALLBACK_REASONS.map(
+              /**
+               * 初始化每种回退原因的计数。
+               * @param reason - 回退原因名称。
+               */
+              (reason) => [reason, 0]
+            )
+          );
           report = {
             /** 本轮识别到重载声明或导入的模块数。 */
             modules: 0,
@@ -1785,14 +2090,16 @@ function overloadPlugin(options = {}) {
             /** 跨文件守卫调用点数，已包含在 guarded 中。 */
             crossFile: 0,
             /** 识别到但交给原有分派器执行的调用点数。 */
-            fallback: 0
+            fallback: 0,
+            /** 各回退原因对应的调用点数。 */
+            reasons
           };
         }
       );
       build.onEnd(
         /** 向调用方报告本轮统计的副本。 */
         () => {
-          onReport?.({ ...report });
+          onReport?.({ ...report, reasons: { ...reasons } });
         }
       );
       build.onLoad(
@@ -1836,7 +2143,9 @@ function overloadPlugin(options = {}) {
                 resolved.set(dep.path, file);
               }
               watchFiles.add(file);
-              for (const entry of await inspect(file)) {
+              const entries = await inspect(file);
+              for (const nestedDep of dependencies.get(file) ?? []) watchFiles.add(nestedDep);
+              for (const entry of entries) {
                 if (entry.name === dep.name)
                   imports.push({
                     ...entry,
@@ -1855,6 +2164,7 @@ function overloadPlugin(options = {}) {
           report.guarded += result.guarded;
           report.crossFile += result.crossFile;
           report.fallback += result.fallback;
+          for (const reason of FALLBACK_REASONS) reasons[reason] += result.reasons[reason];
           if (!result.direct && !result.guarded && !result.linked) return;
           let contents = result.code.toString();
           if (build.initialOptions.sourcemap) {

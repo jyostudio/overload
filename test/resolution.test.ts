@@ -415,6 +415,59 @@ const fnRestTie = overload()
   );
 assertEqual(fnRestTie({}), 'b:0', 'params 平局规则 - rest 吸收元素更少者更好');
 
+/* ---------- 9b. 零个剩余实参时的 rest 元素类型特异性 ---------- */
+const restZeroElements = overload()
+  .add([String, { params: Number }], () => 'number-rest')
+  .add([String, { params: Object }], () => 'object-rest')
+  .compile();
+assertEqual(
+  restZeroElements('x'),
+  'number-rest',
+  'rest 零元素 - 固定参数后 Number rest 比 Object rest 更具体',
+);
+const restZeroElementsReverse = overload()
+  .add([String, { params: Object }], () => 'object-rest')
+  .add([String, { params: Number }], () => 'number-rest')
+  .compile();
+assertEqual(
+  restZeroElementsReverse('x'),
+  'number-rest',
+  'rest 零元素 - 相反注册顺序仍选择 Number rest',
+);
+assertEqual(restZeroElements('x', 1), 'number-rest', 'rest 单元素 - 展开形 Number 胜过 Object');
+assertEqual(restZeroElementsReverse('x', 1), 'number-rest', 'rest 单元素 - 相反顺序仍选择 Number');
+assertEqual(restZeroElements('x', [1, 2]), 'number-rest', 'rest 正规形数组 - Number 元素类型胜过 Object');
+assertEqual(restZeroElements('x', { a: 1 }), 'object-rest', 'rest 单元素 - 对象匹配 Object rest');
+
+const restNoFixed = overload()
+  .add([{ params: Number }], () => 'number-rest')
+  .add([{ params: Object }], () => 'object-rest')
+  .compile();
+assertEqual(restNoFixed(), 'number-rest', 'rest 零参数 - 无固定参数且零个 rest 元素比较元素类型');
+assertEqual(restNoFixed(1), 'number-rest', 'rest 零参数 - 单个 rest 元素');
+assertEqual(restNoFixed({ a: 1 }), 'object-rest', 'rest 零参数 - 对象走 Object rest');
+const restNoFixedReverse = overload()
+  .add([{ params: Object }], () => 'object-rest')
+  .add([{ params: Number }], () => 'number-rest')
+  .compile();
+assertEqual(restNoFixedReverse(), 'number-rest', 'rest 零参数 - 相反顺序仍比较元素类型');
+
+const normalVsRest = overload()
+  .add([], () => 'normal')
+  .add([{ params: Number }], () => 'rest')
+  .compile();
+assertEqual(normalVsRest(), 'normal', 'rest 零参数 - 无参正规签名优先于空 rest');
+
+const restIncomparable = overload()
+  .add([String, { params: Number }], () => 'number-rest')
+  .add([String, { params: String }], () => 'string-rest')
+  .compile();
+assertThrows(
+  /** 触发待验证的异常，不在回调内捕获错误。 */ () => restIncomparable('x'),
+  '歧义',
+  'rest 零元素 - 不可比较的元素类型仍保留歧义',
+);
+
 /* ---------- 10. 用户定义转换 ⇄ ---------- */
 class C {
   /** 转换测试使用的数值。 */
@@ -682,6 +735,48 @@ try {
   const message = e instanceof Error ? e.message : String(e);
   assert(message.startsWith('方法 (匿名) 调用错误'), '错误文本 - 头部');
   assert(message.includes('参数1：预期 String 但得到 Number'), '错误文本 - 参数描述');
+}
+
+const fnErrDedup = overload()
+  .add([String, Number], /** 处理签名 [String, Number] 的测试调用。 */ () => 'sn')
+  .add([String, Boolean], /** 处理签名 [String, Boolean] 的测试调用。 */ () => 'sb');
+try {
+  fnErrDedup(1, 1);
+  assert(false, '错误去重 - 应抛出');
+} catch (e) {
+  const message = e instanceof Error ? e.message : String(e);
+  const repeated = (message.match(/参数1：预期 String/g) ?? []).length;
+  assert(repeated === 1, '错误去重 - 同一位置相同预期类型只出现一次');
+  assert(message.includes('参数2：预期 Boolean'), '错误去重 - 保留其他位置的失败');
+  assert(!message.includes('参数2：预期 Number'), '错误去重 - 匹配成功的位置不出现失败');
+}
+
+const failingUnion = [Number, Boolean] as const;
+const fnErrDedupUnion = overload()
+  .add([failingUnion as never], /** 处理签名 [Number, Boolean] 的测试调用。 */ () => 'union')
+  .add(
+    [failingUnion as never, String],
+    /** 处理签名 [Number, Boolean, String] 的测试调用。 */ () => 'union-string',
+  );
+try {
+  fnErrDedupUnion(undefined);
+  assert(false, '错误去重（联合）- 应抛出');
+} catch (e) {
+  const message = e instanceof Error ? e.message : String(e);
+  const repeated = (message.match(/参数1：预期 Number、Boolean/g) ?? []).length;
+  assert(repeated === 1, '错误去重（联合）- 结构化比较合并相同联合预期');
+}
+
+const fnErrDistinct = overload()
+  .add([Number], /** 处理签名 [Number] 的测试调用。 */ () => 1)
+  .add([String], /** 处理签名 [String] 的测试调用。 */ () => 's');
+try {
+  fnErrDistinct(undefined);
+  assert(false, '错误保留不同类型 - 应抛出');
+} catch (e) {
+  const message = e instanceof Error ? e.message : String(e);
+  assert(message.includes('参数1：预期 Number'), '错误保留不同预期 Number');
+  assert(message.includes('参数1：预期 String'), '错误保留不同预期 String');
 }
 
 console.log(`\n--- 测试统计 ---\n总计: ${total}, 通过: ${pass}, 失败: ${fail}`);

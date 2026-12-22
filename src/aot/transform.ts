@@ -115,6 +115,53 @@ function literal(expr: ts.Expression): string | undefined {
     return "Number";
 }
 
+/** 无法静态改写而留给运行时决议的调用点原因。 */
+export type OverloadFallbackReason =
+  | "optional-chain"
+  | "explicit-type-arguments"
+  | "spread-argument"
+  | "competing-signatures"
+  | "unknown-argument-type"
+  | "no-matching-signature"
+  | "before-declaration"
+  | "declaration-internal"
+  | "runtime-template"
+  | "shadowed-intrinsics";
+
+/** 全部回退原因名称，按固定顺序初始化报告字段。 */
+export const FALLBACK_REASONS: readonly OverloadFallbackReason[] = [
+  "optional-chain",
+  "explicit-type-arguments",
+  "spread-argument",
+  "competing-signatures",
+  "unknown-argument-type",
+  "no-matching-signature",
+  "before-declaration",
+  "declaration-internal",
+  "runtime-template",
+  "shadowed-intrinsics",
+];
+
+/** 简单 TS 原始类型注解到描述符名称的映射；不推断联合、字面量或对象类型。 */
+const TYPE_ANNOTATIONS: Partial<Record<ts.SyntaxKind, string>> = {
+  [ts.SyntaxKind.NumberKeyword]: "Number",
+  [ts.SyntaxKind.StringKeyword]: "String",
+  [ts.SyntaxKind.BooleanKeyword]: "Boolean",
+  [ts.SyntaxKind.BigIntKeyword]: "BigInt",
+  [ts.SyntaxKind.SymbolKeyword]: "Symbol",
+};
+
+/**
+ * 将简单 TS 类型注解映射为运行时分支名称。
+ * @param type - 类型注解节点。
+ * @returns 对应的构造器名称；不是受支持的原始类型注解时返回 undefined。
+ */
+function simpleType(type: ts.TypeNode | undefined): string | undefined {
+  if (!type) return;
+  while (ts.isParenthesizedTypeNode(type)) type = type.type;
+  return TYPE_ANNOTATIONS[type.kind];
+}
+
 // 只解析从默认导入开始的完整固定签名链。任一分支依赖动态值时，放弃静态改写。
 
 /**
@@ -176,7 +223,7 @@ type Loader = keyof typeof kinds;
 
 /** 可向其他模块提供的重载声明信息，不包含用户函数本身。 */
 export interface ExportInfo {
-  /** 模块导出的重载常量名或类名。 */
+  /** 模块对外导出的名称；默认导出使用 "default"。 */
   name: string;
   /** 类静态字段名；顶层重载常量不设置此项。 */
   member?: string;
@@ -184,6 +231,15 @@ export interface ExportInfo {
   types: string[][];
   /** 区分同名模块导出和静态字段的唯一标识。 */
   id: string;
+  /** 导出别名背后的本地声明名；用于在提供方定位声明并在调用方改写类型名。 */
+  localName?: string;
+  /** 尚未解析的模块重导出信息，由构建插件解析成具体声明。 */
+  reExport?: {
+    /** 被重导出的相对模块路径。 */
+    path: string;
+    /** 被重导出的导出名；`*` 表示导出全部具名成员。 */
+    imported: string;
+  };
 }
 
 /** 调用模块可见的导出声明，附带导入后的本地名称。 */
@@ -219,19 +275,34 @@ export function exportsOf(text: string, loader: Loader, id: string): ExportInfo[
       factories.add(s.importClause.name.text);
     if (ts.isClassDeclaration(s) && s.name) allowed.add(s.name.text);
   }
+  const consts = new Map<string, ts.Expression>();
+  const classes = new Map<string, ts.ClassDeclaration>();
+  for (const s of file.statements) {
+    if (
+      ts.isVariableStatement(s) &&
+      s.declarationList.flags & ts.NodeFlags.Const &&
+      s.declarationList.declarations.length === 1
+    ) {
+      const d = s.declarationList.declarations[0];
+      if (ts.isIdentifier(d.name) && d.initializer) consts.set(d.name.text, d.initializer);
+    } else if (ts.isClassDeclaration(s) && s.name && !ts.getDecorators(s)?.length) {
+      classes.set(s.name.text, s);
+    }
+  }
   const out: ExportInfo[] = [];
 
   /**
    * 登记可以静态解析的导出签名，保留原始分支顺序。
-   * @param name - 当前声明的标识符。
+   * @param name - 模块对外导出的名称。
+   * @param localName - 提供方模块内部声明名称。
    * @param init - 重载的初始化表达式。
    * @param member - 类的静态成员名；顶层常量无此值。
    */
-  function record(name: string, init: ts.Expression, member?: string) {
+  function record(name: string, localName: string, init: ts.Expression, member?: string) {
     const branches = chain(init, factories, allowed);
     if (branches)
       out.push({
-        /** 模块导出的重载常量名或类名。 */
+        /** 模块对外导出的名称；默认导出使用 "default"。 */
         name,
         /** 类静态字段名；顶层重载常量不设置此项。 */
         member,
@@ -244,9 +315,46 @@ export function exportsOf(text: string, loader: Loader, id: string): ExportInfo[
           (b) => b.types,
         ),
         /** 区分同名模块导出和静态字段的唯一标识。 */
-        id: id + ":" + name + (member ? "." + member : ""),
+        id: id + ":" + localName + (member ? "." + member : ""),
+        /** 导出别名背后的本地声明名。 */
+        localName,
       });
   }
+
+  /**
+   * 登记类声明中的静态重载字段。
+   * @param name - 导出的类名或 "default"。
+   * @param localName - 类在提供方模块内的本地名称。
+   * @param cls - 类声明节点。
+   */
+  function recordClass(name: string, localName: string, cls: ts.ClassDeclaration) {
+    for (const m of cls.members) {
+      if (
+        ts.isPropertyDeclaration(m) &&
+        ts.isIdentifier(m.name) &&
+        m.initializer &&
+        hasModifier(m, ts.SyntaxKind.StaticKeyword) &&
+        !ts.getDecorators(m)?.length
+      )
+        record(name, localName, m.initializer, m.name.text);
+    }
+  }
+
+  /**
+   * 按导出名登记本文件中的常量重载或类静态字段。
+   * @param name - 模块对外导出的名称。
+   * @param localName - 本文件内的声明名称。
+   */
+  function recordLocal(name: string, localName: string) {
+    const init = consts.get(localName);
+    if (init) {
+      record(name, localName, init);
+      return;
+    }
+    const cls = classes.get(localName);
+    if (cls) recordClass(name, localName, cls);
+  }
+
   for (const s of file.statements) {
     if (
       ts.isVariableStatement(s) &&
@@ -255,17 +363,62 @@ export function exportsOf(text: string, loader: Loader, id: string): ExportInfo[
       s.declarationList.declarations.length === 1
     ) {
       const d = s.declarationList.declarations[0];
-      if (d.initializer && ts.isIdentifier(d.name)) record(d.name.text, d.initializer);
-    } else if (ts.isClassDeclaration(s) && s.name && hasModifier(s, ts.SyntaxKind.ExportKeyword)) {
-      for (const m of s.members) {
-        if (
-          ts.isPropertyDeclaration(m) &&
-          ts.isIdentifier(m.name) &&
-          m.initializer &&
-          hasModifier(m, ts.SyntaxKind.StaticKeyword)
-        )
-          record(s.name.text, m.initializer, m.name.text);
+      if (d.initializer && ts.isIdentifier(d.name)) record(d.name.text, d.name.text, d.initializer);
+    } else if (
+      ts.isClassDeclaration(s) &&
+      s.name &&
+      !ts.getDecorators(s)?.length &&
+      (hasModifier(s, ts.SyntaxKind.ExportKeyword) || hasModifier(s, ts.SyntaxKind.DefaultKeyword))
+    ) {
+      const name = hasModifier(s, ts.SyntaxKind.DefaultKeyword) ? "default" : s.name.text;
+      recordClass(name, s.name.text, s);
+    } else if (ts.isExportDeclaration(s) && !s.isTypeOnly) {
+      if (s.moduleSpecifier && ts.isStringLiteral(s.moduleSpecifier)) {
+        const path = s.moduleSpecifier.text;
+        if (!s.exportClause) {
+          out.push({
+            /** 星号重导出占位，由构建插件展开目标模块的全部具名导出。 */
+            name: "*",
+            /** 所有固定签名的参数类型名；重导出解析前为空。 */
+            types: [],
+            /** 尚未解析的模块重导出标记。 */
+            id: "",
+            /** 目标模块路径与星号标记。 */
+            reExport: {
+              /** 被重导出的相对模块路径。 */
+              path,
+              /** 被重导出的导出名；`*` 表示全部具名成员。 */
+              imported: "*",
+            },
+          });
+        } else if (ts.isNamedExports(s.exportClause)) {
+          for (const n of s.exportClause.elements) {
+            if (n.isTypeOnly) continue;
+            out.push({
+              /** 当前模块对外使用的导出名。 */
+              name: n.name.text,
+              /** 所有固定签名的参数类型名；重导出解析前为空。 */
+              types: [],
+              /** 尚未解析的模块重导出标记。 */
+              id: "",
+              /** 目标模块路径与导入名。 */
+              reExport: {
+                /** 被重导出的相对模块路径。 */
+                path,
+                /** 被重导出的导出名。 */
+                imported: (n.propertyName ?? n.name).text,
+              },
+            });
+          }
+        }
+      } else if (s.exportClause && ts.isNamedExports(s.exportClause)) {
+        for (const n of s.exportClause.elements) {
+          if (n.isTypeOnly) continue;
+          recordLocal(n.name.text, (n.propertyName ?? n.name).text);
+        }
       }
+    } else if (ts.isExportAssignment(s) && !s.isExportEquals && ts.isIdentifier(s.expression)) {
+      recordLocal("default", s.expression.text);
     }
   }
   return out;
@@ -297,6 +450,15 @@ export function importsOf(text: string, loader: Loader) {
     )
       continue;
     const names = s.importClause.namedBindings;
+    if (s.importClause.name)
+      list.push({
+        /** 依赖的模块路径。 */
+        path: s.moduleSpecifier.text,
+        /** 被导入的默认导出名。 */
+        name: "default",
+        /** 导入名称在调用方文件中的本地绑定名。 */
+        local: s.importClause.name.text,
+      });
     if (names && ts.isNamedImports(names))
       for (const n of names.elements) {
         if (!n.isTypeOnly)
@@ -332,6 +494,7 @@ export function transform(
   const file = ts.createSourceFile("input." + loader, text, ts.ScriptTarget.Latest, true, kinds[loader]);
   const bindings = new Map<string, number>();
   const refs = new Map<string, ts.Identifier[]>();
+  const declarations = new Map<string, ts.Node[]>();
   const calls: ts.CallExpression[] = [];
   let dynamicScope = false;
   visit(
@@ -367,6 +530,9 @@ export function transform(
         p.name === n
       ) {
         bindings.set(n.text, (bindings.get(n.text) ?? 0) + 1);
+        const list = declarations.get(n.text) ?? [];
+        list.push(p);
+        declarations.set(n.text, list);
       }
     },
   );
@@ -532,15 +698,18 @@ export function transform(
        */
       (s): s is ts.ImportDeclaration =>
         ts.isImportDeclaration(s) &&
-        !!s.importClause?.namedBindings &&
-        ts.isNamedImports(s.importClause.namedBindings) &&
-        s.importClause.namedBindings.elements.some(
-          /**
-           * 匹配调用文件使用的导入名称。
-           * @param n - 导入声明中的一个名称绑定。
-           */
-          (n) => n.name.text === entry.local,
-        ),
+        !!s.importClause &&
+        !s.importClause.isTypeOnly &&
+        (s.importClause.name?.text === entry.local ||
+          (!!s.importClause.namedBindings &&
+            ts.isNamedImports(s.importClause.namedBindings) &&
+            s.importClause.namedBindings.elements.some(
+              /**
+               * 匹配调用文件使用的导入名称。
+               * @param n - 导入声明中的一个名称绑定。
+               */
+              (n) => !n.isTypeOnly && n.name.text === entry.local,
+            ))),
     );
     if (!decl) continue;
     const key = entry.local + (entry.member ? "." + entry.member : "");
@@ -554,10 +723,10 @@ export function transform(
         /** 按参数位置排列的类型名称。 */
         types: types.map(
           /**
-           * 将提供方类名替换为调用方别名。
+           * 将提供方本地类名替换为调用方导入后的本地名称。
            * @param t - 提供方使用的类型名。
            */
-          (t) => (t === entry.name ? entry.local : t),
+          (t) => (t === (entry.localName ?? entry.name) ? entry.local : t),
         ),
         /** 注册时的实现表达式，保留原词法作用域。 */
         impl: decl.moduleSpecifier,
@@ -606,18 +775,102 @@ export function transform(
   }
 
   /**
+   * 读取最近词法绑定上的简单原始类型注解。
+   * @param arg - 需要查找绑定注解的标识符。
+   * @returns 受支持的原始类型名；没有注解、注解不受支持或绑定来自导入/函数时返回 undefined。
+   */
+  function annotationOf(arg: ts.Identifier): string | undefined {
+    for (let scope: ts.Node | undefined = arg.parent; scope; scope = scope.parent) {
+      if (ts.isBlock(scope) || ts.isModuleBlock(scope) || ts.isSourceFile(scope)) {
+        for (const statement of scope.statements) {
+          if (ts.isVariableStatement(statement)) {
+            for (const d of statement.declarationList.declarations) {
+              if (ts.isIdentifier(d.name) && d.name.text === arg.text) return simpleType(d.type);
+            }
+          } else if (ts.isFunctionDeclaration(statement) && statement.name?.text === arg.text) {
+            return;
+          } else if (ts.isClassDeclaration(statement) && statement.name?.text === arg.text) {
+            return;
+          } else if (ts.isImportDeclaration(statement) && statement.importClause) {
+            if (statement.importClause.name?.text === arg.text) return;
+            const names = statement.importClause.namedBindings;
+            if (names && ts.isNamespaceImport(names) && names.name.text === arg.text) return;
+            if (names && ts.isNamedImports(names) && names.elements.some((n) => n.name.text === arg.text))
+              return;
+          } else if (ts.isEnumDeclaration(statement) && statement.name.text === arg.text) {
+            return;
+          }
+        }
+      } else if (ts.isFunctionLike(scope)) {
+        const parameters = (scope as ts.FunctionLikeDeclaration).parameters;
+        if (parameters) {
+          for (const p of parameters) {
+            if (ts.isIdentifier(p.name) && p.name.text === arg.text) return simpleType(p.type);
+          }
+        }
+      } else if (ts.isCatchClause(scope)) {
+        const variable = scope.variableDeclaration;
+        if (variable && ts.isIdentifier(variable.name) && variable.name.text === arg.text)
+          return simpleType(variable.type);
+      } else if (ts.isForStatement(scope) || ts.isForInStatement(scope) || ts.isForOfStatement(scope)) {
+        const init = scope.initializer;
+        if (init && ts.isVariableDeclarationList(init)) {
+          for (const d of init.declarations) {
+            if (ts.isIdentifier(d.name) && d.name.text === arg.text) return simpleType(d.type);
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * 读取本地函数声明或函数表达式的简单返回类型注解。
+   * @param callee - 调用表达式中的被调用者。
+   * @returns 受支持的原始返回类型名；无法唯一确定本地函数时返回 undefined。
+   */
+  function returnAnnotation(callee: ts.Expression): string | undefined {
+    if (!ts.isIdentifier(callee)) return;
+    const decls = declarations.get(callee.text);
+    if (decls?.length !== 1 || !unique(callee.text)) return;
+    const decl = decls[0];
+    if (ts.isFunctionDeclaration(decl) || ts.isFunctionExpression(decl)) return simpleType(decl.type);
+    if (ts.isVariableDeclaration(decl) && decl.initializer) {
+      const init = decl.initializer;
+      if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) return simpleType(init.type);
+    }
+  }
+
+  /**
    * 结合字面量、局部常量、构造表达式及回调参数推断实参。
    * @param arg - 调用点的实参表达式。
    * @returns 候选类型名；需要运行时判断时返回 undefined。
    */
   function infer(arg: ts.Expression): string | undefined {
+    while (ts.isParenthesizedExpression(arg) || ts.isNonNullExpression(arg)) arg = arg.expression;
+    if (ts.isAsExpression(arg) || ts.isTypeAssertionExpression(arg)) return simpleType(arg.type);
     const primitive = literal(arg);
     if (primitive) return primitive;
+    if (ts.isCallExpression(arg)) {
+      const result = returnAnnotation(arg.expression);
+      if (result) return result;
+    }
     if (ts.isNewExpression(arg) && ts.isIdentifier(arg.expression) && classes.has(arg.expression.text))
       return arg.expression.text;
     if (!ts.isIdentifier(arg)) return;
     const init = initializer(arg);
-    if (init && init.end < arg.pos && (literal(init) || ts.isNewExpression(init))) return infer(init);
+    if (init && init.end < arg.pos) {
+      if (literal(init) || ts.isNewExpression(init)) return infer(init);
+      if (
+        ts.isCallExpression(init) ||
+        ts.isAsExpression(init) ||
+        ts.isTypeAssertionExpression(init)
+      ) {
+        const fromInit = infer(init);
+        if (fromInit) return fromInit;
+      }
+    }
+    const annotation = annotationOf(arg);
+    if (annotation) return annotation;
     // 描述符只能提示可能的类型。运行时仍要检查实际值，不能跨嵌套函数推断。
 
     for (let scope: ts.Node = arg.parent; scope; scope = scope.parent) {
@@ -673,6 +926,15 @@ export function transform(
   }
 
   const code = new MagicString(text);
+  const reasons = Object.fromEntries(
+    FALLBACK_REASONS.map(
+      /**
+       * 初始化每种回退原因的计数。
+       * @param reason - 回退原因名称。
+       */
+      (reason) => [reason, 0],
+    ),
+  ) as Record<OverloadFallbackReason, number>;
   let serial = 0,
     direct = 0,
     guarded = 0,
@@ -732,12 +994,18 @@ export function transform(
   }
   // 虚拟模块仅由本次打包共享。克隆或替换后的函数不会继承原入口的弱引用记录。
 
+  const linkedTargets = new Set<string>();
   for (const e of exports) {
-    const target = targets.get(e.name + (e.member ? "." + e.member : ""));
+    if (e.reExport) continue;
+    const localName = e.localName ?? e.name;
+    const key = localName + (e.member ? "." + e.member : "");
+    if (linkedTargets.has(key)) continue;
+    const target = targets.get(key);
     if (!target?.init || target.private) continue;
     target.remote = e.id;
     target.registry = sharedTable();
     link(target, target.registry);
+    linkedTargets.add(key);
     linked++;
   }
 
@@ -848,13 +1116,18 @@ export function transform(
     const target = targets.get(key);
     if (!target) continue;
     fallback++;
-    if (
-      call.questionDotToken ||
-      call.typeArguments ||
-      callee.flags & ts.NodeFlags.OptionalChain ||
-      call.arguments.some(ts.isSpreadElement)
-    )
+    if (call.questionDotToken || callee.flags & ts.NodeFlags.OptionalChain) {
+      reasons["optional-chain"]++;
       continue;
+    }
+    if (call.typeArguments) {
+      reasons["explicit-type-arguments"]++;
+      continue;
+    }
+    if (call.arguments.some(ts.isSpreadElement)) {
+      reasons["spread-argument"]++;
+      continue;
+    }
     // 同类型双参数已有专用运行时模板，不重复生成守卫。
 
     const peers = target.branches.filter(
@@ -880,8 +1153,10 @@ export function transform(
             (t) => !primitives.has(t),
           ),
       )
-    )
+    ) {
+      reasons["competing-signatures"]++;
       continue;
+    }
     const inferred = call.arguments.map(infer);
     const branch = target.branches.find(
       /**
@@ -899,10 +1174,19 @@ export function transform(
           (t, i) => inferred[i] === t,
         ),
     );
-    if (!branch) continue;
+    if (!branch) {
+      reasons[inferred.some((t) => t === undefined) ? "unknown-argument-type" : "no-matching-signature"]++;
+      continue;
+    }
     // 后声明的绑定可能仍在暂时性死区，保留提前访问的原行为。
-    if (call.pos < target.statement.pos) continue;
-    if (target.private && call.end <= target.statement.end) continue;
+    if (call.pos < target.statement.pos) {
+      reasons["before-declaration"]++;
+      continue;
+    }
+    if (target.private && call.end <= target.statement.end) {
+      reasons["declaration-internal"]++;
+      continue;
+    }
     // 静态初始化可能早于赋值。回调即使稍后执行，也需要读取当时的绑定。
 
     if (call.end <= target.statement.end) {
@@ -912,8 +1196,10 @@ export function transform(
         !parent ||
         !(ts.isArrowFunction(parent) || ts.isFunctionExpression(parent)) ||
         !callbacks.has(parent)
-      )
+      ) {
+        reasons["declaration-internal"]++;
         continue;
+      }
     }
     // 只有未逃逸的局部常量和确定的基本类型实参才允许绕过生命周期检查。类名或回调标注不足以证明安全。
 
@@ -955,14 +1241,18 @@ export function transform(
         branch.types.length === 2 &&
         first === second &&
         (first === "Number" || classes.has(first))
-      )
+      ) {
+        reasons["runtime-template"]++;
         continue;
+      }
       if (
         bindings.has("Reflect") ||
         bindings.has("WeakMap") ||
         (profile && (bindings.has("globalThis") || bindings.has("Symbol")))
-      )
+      ) {
+        reasons["shadowed-intrinsics"]++;
         continue;
+      }
       const name = guard(target, branch);
       const open = call.getChildren(file).find(
         /**
@@ -994,5 +1284,7 @@ export function transform(
     crossFile,
     /** 当前模块中已建立跨文件运行时绑定的声明数。 */
     linked,
+    /** 各回退原因对应的调用点数，总和等于 fallback。 */
+    reasons,
   };
 }

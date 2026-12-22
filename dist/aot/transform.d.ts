@@ -14,11 +14,15 @@ declare const kinds: {
     /** 包含 JSX 的 TypeScript 源码。 */
     tsx: ts.ScriptKind;
 };
+/** 无法静态改写而留给运行时决议的调用点原因。 */
+export type OverloadFallbackReason = "optional-chain" | "explicit-type-arguments" | "spread-argument" | "competing-signatures" | "unknown-argument-type" | "no-matching-signature" | "before-declaration" | "declaration-internal" | "runtime-template" | "shadowed-intrinsics";
+/** 全部回退原因名称，按固定顺序初始化报告字段。 */
+export declare const FALLBACK_REASONS: readonly OverloadFallbackReason[];
 /** 语法分析器支持的源码加载器名称。 */
 type Loader = keyof typeof kinds;
 /** 可向其他模块提供的重载声明信息，不包含用户函数本身。 */
 export interface ExportInfo {
-    /** 模块导出的重载常量名或类名。 */
+    /** 模块对外导出的名称；默认导出使用 "default"。 */
     name: string;
     /** 类静态字段名；顶层重载常量不设置此项。 */
     member?: string;
@@ -26,6 +30,15 @@ export interface ExportInfo {
     types: string[][];
     /** 区分同名模块导出和静态字段的唯一标识。 */
     id: string;
+    /** 导出别名背后的本地声明名；用于在提供方定位声明并在调用方改写类型名。 */
+    localName?: string;
+    /** 尚未解析的模块重导出信息，由构建插件解析成具体声明。 */
+    reExport?: {
+        /** 被重导出的相对模块路径。 */
+        path: string;
+        /** 被重导出的导出名；`*` 表示导出全部具名成员。 */
+        imported: string;
+    };
 }
 /** 调用模块可见的导出声明，附带导入后的本地名称。 */
 export interface ImportInfo extends ExportInfo {
@@ -80,5 +93,7 @@ export declare function transform(text: string, loader: Loader, imports?: Import
     crossFile: number;
     /** 当前模块中已建立跨文件运行时绑定的声明数。 */
     linked: number;
+    /** 各回退原因对应的调用点数，总和等于 fallback。 */
+    reasons: Record<OverloadFallbackReason, number>;
 } | undefined;
 export {};

@@ -10,9 +10,13 @@ import {
   exportsOf,
   importsOf,
   LINK_MODULE,
+  FALLBACK_REASONS,
   type ExportInfo,
   type ImportInfo,
+  type OverloadFallbackReason,
 } from "./transform.js";
+
+export type { OverloadFallbackReason } from "./transform.js";
 
 /** 单次构建的调用点统计。增量构建开始时重新计数。 */
 export interface OverloadReport {
@@ -31,6 +35,9 @@ export interface OverloadReport {
 
   /** 识别到但交给原有分派器执行的调用点数。 */
   fallback: number;
+
+  /** 各回退原因对应的调用点数。所有原因计数之和等于 fallback。 */
+  reasons: Readonly<Record<OverloadFallbackReason, number>>;
 }
 
 /** 可选的构建范围、统计和调试配置。所有字段均可省略。 */
@@ -83,9 +90,12 @@ export default function overloadPlugin(options: OverloadOptions = {}): Plugin {
      */
     setup(build) {
       let report: OverloadReport;
+      let reasons: Record<OverloadFallbackReason, number>;
       const bundle = !!build.initialOptions.bundle;
       const ids = new Map<string, string>();
+      const rawProviders = new Map<string, Promise<ExportInfo[]>>();
       const providers = new Map<string, Promise<ExportInfo[]>>();
+      const dependencies = new Map<string, Set<string>>();
 
       /**
        * 排除依赖、声明文件以及用户明确排除的路径。
@@ -115,10 +125,10 @@ export default function overloadPlugin(options: OverloadOptions = {}): Plugin {
        * @param source - 已读取的源码文本；省略时按路径读取。
        * @returns 此模块可参与跨文件优化的导出声明。
        */
-      function inspect(path: string, source?: string): Promise<ExportInfo[]> {
-        if (!providers.has(path)) {
+      function rawInspect(path: string, source?: string): Promise<ExportInfo[]> {
+        if (!rawProviders.has(path)) {
           if (!ids.has(path)) ids.set(path, String(ids.size));
-          providers.set(
+          rawProviders.set(
             path,
             /**
              * 按加载器筛选并解析提供方源码。
@@ -128,17 +138,105 @@ export default function overloadPlugin(options: OverloadOptions = {}): Plugin {
               const loader = loaderOf(path);
               if (!loader || !eligible(path)) return [];
               const text = source ?? (await readFile(path, "utf8"));
-              if (
-                !text.includes("@jyostudio/overload") ||
-                !text.includes("compile") ||
-                /[#@]\s*sourceMappingURL=/.test(text)
-              )
-                return [];
+              if (/[#@]\s*sourceMappingURL=/.test(text)) return [];
+              const mayDeclare = text.includes("@jyostudio/overload") && text.includes("compile");
+              const mayExportBindings =
+                /\bexport\s*(?:\{[^}]*\}|default\b)/.test(text) ||
+                /\bexport\s*\*\s*(?:as\s+\w+\s*)?from\s*['"]/.test(text);
+              if (!mayDeclare && !mayExportBindings) return [];
               return exportsOf(text, loader, ids.get(path)!);
             })(),
           );
         }
-        return providers.get(path)!;
+        return rawProviders.get(path)!;
+      }
+
+      /**
+       * 解析模块导出，展开 `export ... from` 重导出链，并缓存结果与传递依赖。
+       * @param path - 提供方源文件的绝对路径。
+       * @param chain - 当前解析路径链，用于防止循环重导出。
+       * @param source - 已读取的源码文本；省略时按路径读取。
+       * @returns 展开后的可跨模块导出声明。
+       */
+      function resolve(path: string, chain: string[], source?: string): Promise<ExportInfo[]> {
+        const cached = providers.get(path);
+        if (cached) return cached;
+        const pending = (async () => {
+          const raw = await rawInspect(path, source);
+          const out: ExportInfo[] = [];
+          const deps = new Set<string>();
+          let cyclic = false;
+          for (const entry of raw) {
+            if (!entry.reExport) {
+              out.push(entry);
+              continue;
+            }
+            const { path: spec, imported } = entry.reExport;
+            if (!spec.startsWith(".")) continue;
+            const result = await build.resolve(spec, {
+              /** 触发模块解析的导入方式。 */
+              kind: "import-statement",
+              /** 发起重导出的源码文件绝对路径。 */
+              importer: path,
+              /** 解析相对路径时使用的基准目录。 */
+              resolveDir: dirname(path),
+              /** 区分磁盘文件和插件虚拟模块的命名空间。 */
+              namespace: "file",
+            });
+            if (
+              result.errors.length ||
+              result.external ||
+              result.namespace !== "file" ||
+              !eligible(result.path)
+            )
+              continue;
+            if (chain.includes(result.path)) {
+              cyclic = true;
+              continue;
+            }
+            deps.add(result.path);
+            const nested = await resolve(result.path, [...chain, result.path]);
+            for (const dep of dependencies.get(result.path) ?? []) deps.add(dep);
+            for (const item of nested) {
+              if (imported === "*") {
+                if (item.name === "default") continue;
+                out.push(item);
+              } else if (item.name === imported) {
+                out.push({
+                  ...item,
+                  /** 当前模块对外使用的导出名。 */
+                  name: entry.name,
+                  /** 原始提供方模块中的本地声明名。 */
+                  localName: item.localName ?? item.name,
+                });
+              }
+            }
+          }
+          dependencies.set(path, deps);
+          return { out, cyclic };
+        })();
+        const resolved = pending.then(
+          /**
+           * 循环重导出不写入全局缓存，避免其他入口读到不完整的结果。
+           * @param value - 本次解析结果及是否存在循环标记。
+           */
+          ({ out, cyclic }) => {
+            if (cyclic) providers.delete(path);
+            return out;
+          },
+        );
+        providers.set(path, resolved);
+        return resolved;
+      }
+
+      /**
+       * 读取模块导出并展开重导出链。
+       * @param path - 提供方源文件的绝对路径。
+       * @param source - 已读取的源码文本；省略时按路径读取。
+       * @returns 可跨模块使用的导出声明。
+       */
+      function inspect(path: string, source?: string): Promise<ExportInfo[]> {
+        return resolve(path, [path], source);
       }
       build.onResolve(
         {
@@ -171,7 +269,18 @@ export default function overloadPlugin(options: OverloadOptions = {}): Plugin {
       build.onStart(
         /** 清空上轮分析并重置统计。 */
         () => {
+          rawProviders.clear();
           providers.clear();
+          dependencies.clear();
+          reasons = Object.fromEntries(
+            FALLBACK_REASONS.map(
+              /**
+               * 初始化每种回退原因的计数。
+               * @param reason - 回退原因名称。
+               */
+              (reason) => [reason, 0],
+            ),
+          ) as Record<OverloadFallbackReason, number>;
           report = {
             /** 本轮识别到重载声明或导入的模块数。 */
             modules: 0,
@@ -185,13 +294,15 @@ export default function overloadPlugin(options: OverloadOptions = {}): Plugin {
             crossFile: 0,
             /** 识别到但交给原有分派器执行的调用点数。 */
             fallback: 0,
+            /** 各回退原因对应的调用点数。 */
+            reasons,
           };
         },
       );
       build.onEnd(
         /** 向调用方报告本轮统计的副本。 */
         () => {
-          onReport?.({ ...report });
+          onReport?.({ ...report, reasons: { ...reasons } });
         },
       );
       build.onLoad(
@@ -240,7 +351,9 @@ export default function overloadPlugin(options: OverloadOptions = {}): Plugin {
                 resolved.set(dep.path, file);
               }
               watchFiles.add(file);
-              for (const entry of await inspect(file)) {
+              const entries = await inspect(file);
+              for (const nestedDep of dependencies.get(file) ?? []) watchFiles.add(nestedDep);
+              for (const entry of entries) {
                 if (entry.name === dep.name)
                   imports.push({
                     ...entry,
@@ -259,6 +372,7 @@ export default function overloadPlugin(options: OverloadOptions = {}): Plugin {
           report.guarded += result.guarded;
           report.crossFile += result.crossFile;
           report.fallback += result.fallback;
+          for (const reason of FALLBACK_REASONS) reasons[reason] += result.reasons[reason];
           if (!result.direct && !result.guarded && !result.linked) return;
           let contents = result.code.toString();
           if (build.initialOptions.sourcemap) {

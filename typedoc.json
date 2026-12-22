@@ -5,7 +5,8 @@
     "entryPoints": [
         "./src/index.ts",
         "./src/matchers/json-schema.ts",
-        "./src/decorators/setter-check.ts"
+        "./src/decorators/setter-check.ts",
+        "./src/aot/esbuild.ts"
     ],
     "out": "./docs",
     "lang": "zh",

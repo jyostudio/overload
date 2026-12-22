@@ -44,15 +44,55 @@ await build({
 });
 ```
 
-插件识别从 `@jyostudio/overload` 默认导入、以 `.compile()` 结束的固定签名注册链。启用 `bundle: true` 后，还可以分析通过相对路径具名导入的重载常量和类静态字段，包括使用 `as` 声明的别名。
+插件识别从 `@jyostudio/overload` 默认导入、以 `.compile()` 结束的固定签名注册链。它只解析语法树，不执行用户模块，也不是完整的 TypeScript 类型检查器。
+
+#### 支持矩阵
+
+**支持声明与导出：**
+
+- 单变量声明语句的 `const x = overload(...).add(...).compile()` 或 `overload(...).compile()`；每个 `.add` 的签名数组只接受内置基本类型构造器标识符（`Number`、`String`、`Boolean`、`BigInt`、`Symbol`）和当前文件声明且唯一的非装饰类名；实现可以是内联箭头函数、函数表达式或标识符。
+- `export const x = ...`、`export { x }`、`export { x as alias }`、`export default x`、`export { x as default }`。
+- 带静态重载字段的类：`export class C { static m = ... }`、`class C { ... }; export { C }`、`export { C as Alias }`、`export default class C { ... }`（实例字段除静态字段外的成员不参与）。
+- 跨文件（需 `bundle: true`）：相对路径具名导入、别名导入、默认导入（对应提供方的默认常量或默认类导出），以及桶重导出 `export { x } from`、`export { x as y } from`、`export { default } from`、`export { default as y } from`、`export * from`。循环重导出保守跳过。
+
+**支持实参推断（仅用于选择守卫分支，运行时仍会复核实际值）：**
+
+- 数值、字符串、大整数、布尔字面量与 `new 已知类(...)`；`const` 的字面量、`new` 或可解析局部调用初始化。
+- 变量和形参上的简单 TS 原始类型注解：`number`、`string`、`boolean`、`bigint`、`symbol`。
+- 本地函数声明/函数表达式的同五种简单返回类型注解，以及 `as`/`<T>` 到这些简单原始类型的类型断言。
+- 内联重载实现回调的形参按对应签名提供提示（保留既有数据流与写入检查）。注解只是提示：即使运行时值与注解不符，`guarded` 也会因类型检查失败而回退到原重载函数，不会产生错误结果。
+
+**不支持，保留运行时决议（计入 `fallback` 及对应原因）：**
+
+- 针对重载函数的可选链调用/可选方法访问（`fn?.()`、`obj?.fn()`）、显式泛型实参（`fn<number>(x)`）、展开实参（`fn(...args)`）。
+- 声明方面：缺少 `.compile()` 或带参数、无法逐项静态解析的签名（联合数组、可选参数对象、`{ params }`、字符串描述符如 `"*"`/`"..."`/`"number"`、自定义匹配器对象等非标识符描述符）、同一条 `const` 语句声明多个变量、`export default <非标识符表达式>`、`export * as ns from`、命名空间导入 `import * as ns`、非默认方式导入 `overload` 工厂、带装饰器的类或静态字段、已有 `sourceMappingURL` 的文件、`node_modules` 与 `.d.ts`。
+- 实参方面：动态值、属性访问、下标访问、跨文件函数调用（没有本地返回注解）、解构参数注解、对象/类/联合/字面量类型注解、复杂泛型、展开或可选链；同参数数量的多签名包含类等非基本类型竞争时也保守回退。
+- 其余未识别声明、间接调用（如 `Reflect.apply`、把重载函数当参数传递后再调用）不计入报告。
 
 构建报告将识别到的调用点分为三类：
 
-- `direct`：仅对没有导出、别名或生命周期操作的局部常量重载，在基本类型实参可确定时直接调用实现。假设未篡改 JS 内置构造器。
-- `guarded`：对可以预测分支的公开函数、静态方法等，调用时核对原函数身份、存活状态和实参类型。如果方法已替换、销毁或有动态类型钩子，就按普通 JS 调用规则执行本次读到的函数。接收者、属性读取和参数求值顺序与原调用一致。
-- `fallback`：类型未知、展开实参、同参数个数的类签名竞争等情况保留运行时决议。已有双数字或同类双对象专用模板的单签名也可以直接保留，避免重复检查。
+- `direct`：仅对没有导出、别名或生命周期操作的局部常量重载，在基本类型实参可确定（字面量或 `const` 字面量初始化）时直接调用实现。假设未篡改 JS 内置构造器。
+- `guarded`：对可以预测分支的公开函数、静态方法、导入函数、别名与默认/桶重导出，调用时核对原函数身份、存活状态和实参类型。如果方法已替换、销毁或有动态类型钩子，就按普通 JS 调用规则执行本次读到的函数。接收者、属性读取和参数求值顺序与原调用一致。
+- `fallback`：识别到目标但交给原重载分派器执行的调用点，包括**有意留给运行时专用模板的调用**（单签名同类双参数 `Number` 或已知类模板）以及不支持/无法安全推断的语法。它与 `fallback` 原因统计的关系为：`OverloadReport.reasons` 中每个键对应一种回退原因，所有原因计数之和始终等于 `fallback`。
 
-使用 `overloadPlugin({ onReport: console.log })` 查看构建统计。`modules` 和 `declarations` 分别统计识别到的模块和声明。`crossFile` 是 `guarded` 中的跨文件调用点数。未识别的声明和间接调用不计入报告。
+`OverloadReport.reasons` 的回退原因（每个调用点只记录首个阻止改写的原因）：
+
+| 原因键 | 含义 |
+| --- | --- |
+| `optional-chain` | 可选链调用或可选属性访问，如 `fn?.()`、`obj?.fn()` |
+| `explicit-type-arguments` | 调用带显式泛型实参，如 `fn<number>(x)` |
+| `spread-argument` | 含展开实参，如 `fn(...args)` |
+| `competing-signatures` | 同参数数量存在多个候选且包含类等非基本类型，静态无法判定 |
+| `unknown-argument-type` | 至少一个实参类型无法通过支持的规则推断 |
+| `no-matching-signature` | 推断出的类型或参数数量没有对应固定分支 |
+| `before-declaration` | 调用位置早于重载声明，可能处于暂时性死区 |
+| `declaration-internal` | 调用位于重载声明自身语句内部且不在可识别的内联实现回调中 |
+| `runtime-template` | 单签名同类型双参数（`Number` 或已知类）已有运行时专用模板，有意保留 |
+| `shadowed-intrinsics` | 文件内声明或遮蔽了 `Reflect`/`WeakMap`（`profile: true` 时含 `globalThis`/`Symbol`），跳过辅助代码 |
+
+使用 `overloadPlugin({ onReport: console.log })` 查看构建统计。`modules` 和 `declarations` 分别统计识别到的模块和声明；`crossFile` 是 `guarded` 中的跨文件调用点数（包含在 `guarded` 内）。
+
+真实库中的 `direct`/`guarded` 可能为 0：很多重载使用联合、可选参数、剩余参数或自定义匹配器描述符，或者通过循环/辅助函数动态注册，导出形式不在上述支持列表内，调用点又经常传入属性访问、动态值、展开实参或可选链。此时插件不猜测，所有识别到的调用点都计入 `fallback`，可以通过 `reasons` 精确看出主要原因；未改写的调用保持运行时正确性。
 
 - **运行时统计**：设置 `profile: true` 后，首次执行守卫时会创建 `globalThis[Symbol.for("@jyostudio/overload:stats")]`。读取其中的 `hits` 和 `misses` 可查看实际命中和回退次数。默认关闭统计。
 - **文件范围**：`include` 和 `exclude` 匹配绝对路径，排除规则优先。插件跳过 `node_modules`、声明文件和已有 `sourceMappingURL` 的文件。多个插件处理同一文件时，esbuild 采用首个返回内容的 `onLoad`。
@@ -304,7 +344,7 @@ fn("nivk", "?"); // Hello nivk?
 
 1. 优先选择无需展开剩余参数的签名。
 2. 如果都需要展开，优先选择由剩余参数接收的实参更少的签名。
-3. 优先选择参数类型更具体的签名。
+3. 优先选择参数类型更具体的签名（包括双方剩余参数都未接收实参时比较各自声明的剩余元素类型，例如 `{ params: Number }` 优先于 `{ params: Object }`）。
 4. 优先选择不需要补默认值的签名。
 
 下面两个签名各有一个位置精确匹配，另一个位置只匹配基类。两者互有优势，调用会抛出歧义错误：
@@ -324,6 +364,8 @@ fn(new B(), new B());
 ```
 
 传入 `null` 时，`[String]` 比 `[Object]` 更具体，因此优先选择 `[String]`。如果候选是 `[String]` 和 `[Array]`，两者都接受 `null`，但没有一个更具体，调用会抛出歧义错误。
+
+匹配失败的错误信息按“参数位置 + 预期类型”去重：多个签名在同一位置声明相同目标类型时只显示一条（联合类型与剩余元素类型按结构比较，类与匹配器按引用比较）；同一位置的不同预期类型、以及其它位置的失败仍会保留。错误标题保持 `方法 (匿名)`：重载函数可以被别名、克隆并作为类字段保存，没有稳定可靠的函数名可显示，因此不伪造名称。
 
 ### 用户定义转换 `⇄`
 
@@ -394,6 +436,8 @@ fn({ foo: "abcdef", bar: true });
 
 `JSONSchema` 作为自定义匹配器比 `Object` 更具体，因此当同时注册 `[schema]` 与 `[Object]` 时，通过 schema 校验的实参优先走 `[schema]`，校验失败时落到 `[Object]`。
 
+每个 `JSONSchema` 实例持有独立的 Ajv 校验上下文（快速检查与完整诊断各一个），因此相同 `$id` 的多个实例（包括深拷贝得到的两份规则）可以同时编译和匹配，内部 `$ref` 不会在实例间串扰，也不会因为模块级全局 Ajv 单例而阻止已释放实例的规则和编译结果被垃圾回收。保留原有行为：快速路径只返回布尔值，完整路径继续使用中文 Ajv 错误信息（`ajv-i18n`）；构造时校验失败会抛出 `TypeError`，原始 Ajv 异常保存在 `cause` 中，坏规则不会污染后续实例。
+
 ### 在类中使用
 
 ```js
@@ -456,7 +500,7 @@ class A {
 }
 ```
 
-`lazyCheckSetterType` 在 setter 第一次被调用时才计算类型。
+`checkSetterType` 在每次赋值时立即校验描述符；`lazyCheckSetterType` 在 setter 第一次被调用时才调用 lambda 解析类型，并把生成的检查器缓存到该装饰器包装器上：第一次赋值即使因类型不符被拒绝也只解析一次，之后复用同一检查器。校验失败会抛出重载错误，且不调用原设置器；校验通过后按原 `this` 和实参调用原设置器。描述符对应的单参数检查器本身也按描述符引用缓存。
 
 ## 目录结构
 
@@ -493,9 +537,9 @@ src/
 ```bash
 npm run typecheck   # tsc --noEmit 类型检查
 npm run build       # esbuild 打包 dist/*.js + tsc 生成 dist/**/*.d.ts
-npm test            # Node 测试（test/test_add_method.ts、test/resolution.test.ts）
+npm test            # 默认测试链：签名/决议、runtime、类型用例、AOT、correctness（含 decorator 与 json-schema 子路径测试）、差分测试
 npm run test:diff   # 普通 / compile / esbuild 构建差分测试
-npm run test:gc     # Node --expose-gc 验证销毁和克隆后的引用释放
+npm run test:gc     # Node --expose-gc 验证销毁/克隆和 JSONSchema 实例的引用释放（需在 package.json 的 test 脚本追加 `&& npm run test:gc` 才会进入默认链）
 npm run bench:engine # 跨文件调用与向量、标量、矩阵混合签名基准
 npm run bench:math  # Vec3 点积：直接、动态、compile、get、批量
 npm run bench       # 性能基准：原生实现 vs 重载实现（23 种调用方式，median ns/op + 倍率）

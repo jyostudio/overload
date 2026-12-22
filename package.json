@@ -1,7 +1,7 @@
 {
   "name": "@jyostudio/overload",
-  "version": "0.2.0",
-  "description": "C#-style method overload resolution for JavaScript/TypeScript",
+  "version": "0.2.1",
+  "description": "为 JavaScript/TypeScript 提供 C# 风格的运行时函数重载决议，包含 JSON Schema 匹配器、setter 类型检查装饰器与 esbuild AOT 预编译插件。",
   "source": "src/index.ts",
   "main": "dist/index.js",
   "unpkg": "dist/index.js",
@@ -41,14 +41,13 @@
     }
   },
   "scripts": {
-    "publish": "npm publish --access public",
     "build": "npm run build:core && npm run build:json-schema && npm run build:decorator && npm run build:aot && npm run build:types",
     "build:core": "esbuild src/index.ts --bundle --minify --keep-names --sourcemap --format=esm --outfile=dist/index.js",
     "build:json-schema": "esbuild src/matchers/json-schema.ts --bundle --minify --keep-names --sourcemap --format=esm --outfile=dist/jsonSchema.js",
     "build:decorator": "esbuild src/decorators/setter-check.ts --bundle --minify --keep-names --sourcemap --format=esm --outfile=dist/decorator.js",
     "build:types": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "node test/test_add_method.ts && node test/resolution.test.ts && node --disallow-code-generation-from-strings test/runtime.test.js && npm run test:types && npm run test:aot && node test/correctness.test.js && npm run test:diff",
+    "test": "node test/test_add_method.ts && node test/resolution.test.ts && node --disallow-code-generation-from-strings test/runtime.test.js && npm run test:types && npm run test:aot && node test/correctness.test.js && npm run test:diff && npm run test:gc",
     "bench": "node --expose-gc test/benchmark.js",
     "doc": "typedoc --options typedoc.json",
     "test:types": "tsc --noEmit --strict --target ES2022 --module NodeNext --moduleResolution NodeNext test/public-types.ts",
@@ -58,7 +57,8 @@
     "bench:aot": "node test/aot-benchmark.js",
     "test:diff": "node test/differential.test.js",
     "test:gc": "node --expose-gc test/lifecycle-gc.js",
-    "bench:engine": "node test/engine-benchmark.js"
+    "bench:engine": "node test/engine-benchmark.js",
+    "prepack": "npm run build"
   },
   "repository": {
     "type": "git",
@@ -67,7 +67,12 @@
   "keywords": [
     "overload",
     "typescript",
-    "overload-resolution"
+    "runtime",
+    "dispatch",
+    "json-schema",
+    "decorator",
+    "esbuild",
+    "aot"
   ],
   "author": "nivk",
   "license": "MIT",
@@ -96,5 +101,9 @@
     "typescript": {
       "optional": true
     }
-  }
+  },
+  "files": [
+    "dist",
+    "src"
+  ]
 }

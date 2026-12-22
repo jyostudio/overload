@@ -88,6 +88,66 @@ assertThrows(
   '无效的类型描述符',
   '校验非法描述符：Symbol',
 );
+assertThrows(
+  /** 触发待验证的异常，不在回调内捕获错误。 */ () =>
+    overload().add([[]] as any, /** 占位实现，仅验证空联合描述符会被拒绝。 */ () => {}),
+  '无效的类型描述符',
+  '校验非法描述符：空联合 []',
+);
+try {
+  overload().add([[]] as any, /** 占位实现，仅验证空联合抛出 TypeError。 */ () => {});
+  assert(false, '空联合应抛出 TypeError');
+} catch (error) {
+  assert(error instanceof TypeError, '空联合在注册时抛出 TypeError');
+}
+assertThrows(
+  /** 触发待验证的异常，不在回调内捕获错误。 */ () =>
+    overload().add(
+      [[[Number], []]] as any,
+      /** 占位实现，仅验证嵌套空联合描述符会被拒绝。 */ () => {},
+    ),
+  '无效的类型描述符',
+  '校验非法描述符：联合中嵌套空联合',
+);
+assertThrows(
+  /** 触发待验证的异常，不在回调内捕获错误。 */ () =>
+    overload().add(
+      [
+        {
+          /** 剩余参数的元素类型。 */
+          params: [],
+        },
+      ] as any,
+      /** 占位实现，仅验证 rest 的空联合元素类型会被拒绝。 */ () => {},
+    ),
+  '剩余参数 params 的元素类型无效',
+  '校验非法描述符：rest 空联合元素类型',
+);
+assertThrows(
+  /** 触发待验证的异常，不在回调内捕获错误。 */ () =>
+    overload().add(
+      [
+        {
+          /** 形参或校验字段声明的类型。 */
+          type: [],
+          /** 是否允许调用方省略这个位置。 */
+          optional: true,
+        },
+      ] as any,
+      /** 占位实现，仅验证可选参数的空联合类型会被拒绝。 */ () => {},
+    ),
+  '可选参数的类型无效',
+  '校验非法描述符：可选参数空联合类型',
+);
+try {
+  const zeroArgs = overload().add(
+    [],
+    /** 处理无参签名。 */ () => 'empty',
+  );
+  assert(zeroArgs() === 'empty', '空参数列表仍表示无参签名');
+} catch (e) {
+  assert(false, `空参数列表不应被拒绝: ${(e as Error).message}`);
+}
 
 // 2. rest 位置
 assertThrows(
